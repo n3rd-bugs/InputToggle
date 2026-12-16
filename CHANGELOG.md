@@ -3,6 +3,40 @@
 All notable changes to InputToggle are listed here. Versions follow
 [semantic versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-16
+
+### Added
+
+- Site blocking: block websites for every account on the PC, always or on a
+  weekly schedule (one time window per day), behind a 4-digit PIN. A built-in
+  list covers AI chatbots (ChatGPT, Gemini, Claude, Grok, DeepSeek,
+  Perplexity, Meta AI and others), and you can add your own sites. Tray menu:
+  *Site blocking...*, *Allow blocked sites for a while...* (PIN; 15 minutes to
+  4 hours) and *Block the sites again now*.
+- The helper writes the blocked sites into the Windows hosts file between two
+  marker lines and never changes the rest of the file. A second task,
+  `\InputToggle\SiteBlock` (SYSTEM, at startup and every 5 minutes), applies
+  the schedule for every account, also when InputToggle is not running.
+- The helper checks the PIN. It keeps only a salted hash, in a folder that
+  only administrators and SYSTEM can open, and after 5 wrong PINs in a row it
+  accepts one try per 15 minutes.
+- `--siteblock-status` prints the site-blocking settings and state.
+
+### Changed
+
+- Uninstalling also removes InputToggle's lines from the hosts file, the
+  site-blocking task, and the site-blocking settings and PIN.
+- A request to the helper may now have up to 160 lines (a site-blocking
+  request lists up to 100 sites); device requests are unchanged.
+
+### Known limits
+
+- Someone with administrator rights can still edit the hosts file, stop the
+  task or uninstall InputToggle.
+- Microsoft sites, including Copilot, cannot be blocked: Windows Defender
+  treats hosts-file entries for them as tampering and can reset the whole
+  hosts file.
+
 ## [1.2.2] - 2026-10-18
 
 ### Fixed

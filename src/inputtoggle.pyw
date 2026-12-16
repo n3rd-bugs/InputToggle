@@ -36,6 +36,17 @@ DESIGN (split privilege: this program never runs elevated)
       recorded BEFORE the helper runs ("pending") and reconciled afterwards, so
       a crash or a slow helper never leaves an unrecorded disabled device.
 
+SITE BLOCKING
+    Blocks websites (an AI-chatbot list and/or sites the user adds) for every
+    account on the PC, always or on a weekly schedule, by writing them into
+    the Windows hosts file between InputToggle's marker lines. The same
+    helper does it, through the same task; changes need a 4-digit PIN that
+    only the helper can check. The \\InputToggle\\SiteBlock task (SYSTEM, at
+    startup and every 5 minutes) applies the schedule, so it holds for every
+    account whether or not InputToggle is running. An administrator can still
+    edit the hosts file: this keeps children away from the sites, it is not a
+    lock against an administrator.
+
 FROZEN BUILD
     Releases are a PyInstaller "onedir", windowed build installed under
     Program Files. It behaves like the script, except that "Start with
@@ -52,6 +63,7 @@ CLI
                     instance if there is one)
     --quit          ask a running instance to exit cleanly and wait for it
     --status        print the Mouse/Keyboard device inventory (read-only)
+    --siteblock-status   print the site-blocking settings and state (read-only)
     --selftest      read-only self checks (no device changes, no window)
     --out <file>    with --version, --status, --selftest or a --selftest-*
                     mode: also write the output to <file> (UTF-8). --out never
@@ -63,9 +75,11 @@ Logs: %LOCALAPPDATA%\\InputToggle\\inputtoggle.log (rotating 1 MB x3).
 """
 
 import os
+import re
 import sys
 import json
 import time
+import datetime
 import copy
 import tempfile
 import threading
@@ -85,7 +99,7 @@ MUTEX_NAME = "Local\\InputToggle"
 WND_CLASS = "InputToggleWndCls"
 WND_TITLE = "InputToggle"
 TASK_NAME = "\\InputToggle\\Apply"
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 HELPER_LOG_HINT = r"C:\Program Files\InputToggle\logs\helper.log"
 CRD_PROCESS = "remoting_desktop.exe"
 # Auto mode waits (at most this long) for the startup re-enable to finish, so
@@ -669,6 +683,391 @@ def request_is_fresh(issued, now=None):
     if now is None:
         now = time.time()
     return (now - REQUEST_MAX_AGE_S) <= issued <= (now + REQUEST_MAX_SKEW_S)
+
+
+# ========================================================================
+# Site blocking  (PURE logic -- unit tested). The elevated helper does the
+# work (helper/InputToggleHelper.cs, class SiteBlock): it keeps the settings
+# in C:\Program Files\InputToggle\siteblock, checks the PIN and writes the
+# blocked sites into the Windows hosts file. The \InputToggle\SiteBlock task
+# (SYSTEM, at startup and every 5 minutes) applies the schedule, so it works
+# for every account even when InputToggle is not running.
+# ========================================================================
+SITEBLOCK_TASK_NAME = "\\InputToggle\\SiteBlock"
+SITEBLOCK_ACTIONS = ("siteblock-pin", "siteblock-config", "siteblock-allow",
+                     "siteblock-resume")
+SITEBLOCK_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+SITEBLOCK_DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                       "Saturday", "Sunday")
+SITEBLOCK_MODES = ("off", "always", "schedule")
+# (list name, label); the file is lists\<name>.txt next to the app
+SITEBLOCK_LISTS = (("ai-chatbots", "AI chatbots"),)
+SITEBLOCK_MAX_SITES = 100
+SITEBLOCK_PIN_LEN = 4
+# Same list as the helper: Windows Defender treats hosts entries for
+# Microsoft's own domains as a hijack (SettingsModifier:Win32/HostsFileHijack)
+# and can reset the whole hosts file, so they are never blocked this way.
+SITEBLOCK_PROTECTED = (
+    "microsoft.com", "microsoftonline.com", "windows.com", "windows.net",
+    "windowsupdate.com", "live.com", "msn.com", "bing.com", "office.com",
+    "office.net", "skype.com", "msftconnecttest.com", "msftncsi.com",
+    "azure.com", "azureedge.net", "xboxlive.com")
+ALLOW_CHOICES = ((15, "15 minutes"), (30, "30 minutes"), (60, "1 hour"),
+                 (120, "2 hours"), (240, "4 hours"))
+DEFAULT_WINDOW = ("15:00", "19:00")
+# every quarter hour; "24:00" only as an end time
+TIME_CHOICES = tuple("%02d:%02d" % divmod(m, 60) for m in range(0, 24 * 60 + 1, 15))
+SITEBLOCK_RESULT_TIMEOUT_S = 20.0
+
+
+def _program_files():
+    return (os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
+            or "C:\\Program Files")
+
+
+def siteblock_dir():
+    """The helper's settings folder (readable by every account), or
+    $INPUTTOGGLE_SITEBLOCK_DIR for tests."""
+    return (os.environ.get("INPUTTOGGLE_SITEBLOCK_DIR")
+            or os.path.join(_program_files(), APP_NAME, "siteblock"))
+
+
+def lists_dir():
+    """Installed lists (next to app\\), else the repository's lists\\ folder."""
+    d = os.environ.get("INPUTTOGGLE_LISTS_DIR")
+    if d:
+        return d
+    if FROZEN:
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))),
+                            "lists")
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lists")
+
+
+_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def valid_domain(d):
+    """Lower-case ASCII host name with two or more labels; the last label has
+    a letter (so never an IP address). The helper applies the same rule."""
+    if not isinstance(d, str) or not (3 <= len(d) <= 253):
+        return False
+    labels = d.split(".")
+    if len(labels) < 2 or not all(_LABEL_RE.match(lab) for lab in labels):
+        return False
+    return any("a" <= c <= "z" for c in labels[-1])
+
+
+def is_protected_domain(d):
+    return any(d == p or d.endswith("." + p) for p in SITEBLOCK_PROTECTED)
+
+
+def normalize_site(text):
+    """What the user typed -> (domain, "") or (None, reason).
+
+    Accepts a pasted address: 'https://www.Example.com/path' -> 'example.com'.
+    A leading www. is dropped only from a two-label site, because the helper
+    blocks www.<site> for those anyway."""
+    s = (text or "").strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    for sep in "/?#":
+        s = s.split(sep, 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    if s.startswith("*."):
+        s = s[2:]
+    if ":" in s:
+        s = s.split(":", 1)[0]
+    s = s.strip(".")
+    if s and not s.isascii():
+        try:
+            s = s.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError):
+            return None, "not a site name"
+    if s.startswith("www.") and len(s.split(".")) == 3:
+        s = s[4:]
+    if not valid_domain(s):
+        return None, "not a site name"
+    if is_protected_domain(s):
+        return None, "a Microsoft site (Windows would undo the hosts file)"
+    return s, ""
+
+
+def parse_sites_text(text):
+    """The 'more sites' box -> (sites, problems). One site per line; spaces,
+    commas and semicolons separate sites too. Duplicates are dropped."""
+    sites, problems = [], []
+    for tok in re.split(r"[\s,;]+", text or ""):
+        if not tok:
+            continue
+        d, why = normalize_site(tok)
+        if d is None:
+            problems.append("%s: %s" % (_short(tok, 40), why))
+        elif d not in sites:
+            sites.append(d)
+    if len(sites) > SITEBLOCK_MAX_SITES:
+        problems.append("at most %d sites (this has %d)" % (SITEBLOCK_MAX_SITES, len(sites)))
+    return sites, problems
+
+
+def parse_hhmm(t):
+    """'HH:MM' -> minutes since midnight (24:00 = 1440), else None."""
+    m = re.match(r"^(\d\d):(\d\d)$", str(t or ""))
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if mi > 59 or h > 24 or (h == 24 and mi != 0):
+        return None
+    return h * 60 + mi
+
+
+def window_value(start, end):
+    """('15:00', '19:00') -> ('15:00-19:00', '') or (None, reason). An end at
+    or before the start means the window runs past midnight."""
+    s, e = parse_hhmm(start), parse_hhmm(end)
+    if s is None or e is None:
+        return None, "use HH:MM times"
+    if s >= 24 * 60:
+        return None, "a window cannot start at 24:00"
+    if s == e:
+        return None, "From and To are the same time"
+    return "%s-%s" % (start, end), ""
+
+
+def split_window(value):
+    """'15:00-19:00' -> ('15:00', '19:00'); None when not a valid window."""
+    v = str(value or "")
+    if len(v) != 11 or v[5] != "-":
+        return None
+    start, end = v[:5], v[6:]
+    w, _why = window_value(start, end)
+    return (start, end) if w else None
+
+
+def parse_kv(text):
+    """key=value lines -> {key: [values]} (comments and blank lines skipped)."""
+    out = {}
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out.setdefault(k.strip().lower(), []).append(v.strip())
+    return out
+
+
+def _kv_first(kv, key, default=""):
+    vals = kv.get(key)
+    return vals[0] if vals else default
+
+
+def _kv_int(kv, key, default=0):
+    v = _kv_first(kv, key, "")
+    try:
+        return int(v)
+    except ValueError:
+        return default
+
+
+def siteblock_config_from_text(text):
+    """config.txt -> {mode, days: {mon: 'HH:MM-HH:MM' or ''}, lists, sites,
+    allow_until}. Anything invalid is dropped (the helper wrote it)."""
+    kv = parse_kv(text)
+    mode = _kv_first(kv, "mode", "off")
+    cfg = {"mode": mode if mode in SITEBLOCK_MODES else "off", "days": {},
+           "lists": [], "sites": [], "allow_until": _kv_int(kv, "allow_until")}
+    for day in SITEBLOCK_DAYS:
+        v = _kv_first(kv, day, "")
+        cfg["days"][day] = v if split_window(v) else ""
+    known = [name for name, _label in SITEBLOCK_LISTS]
+    cfg["lists"] = [v for v in dict.fromkeys(kv.get("list", [])) if v in known]
+    cfg["sites"] = [v for v in dict.fromkeys(kv.get("site", [])) if valid_domain(v)]
+    return cfg
+
+
+def siteblock_status_from_text(text):
+    """status.txt -> dict with typed values."""
+    kv = parse_kv(text)
+    return {"mode": _kv_first(kv, "mode", "off"),
+            "blocking": _kv_first(kv, "blocking", "0") == "1",
+            "reason": _kv_first(kv, "reason", ""),
+            "until": _kv_int(kv, "until"),
+            "allow_until": _kv_int(kv, "allow_until"),
+            "sites": _kv_int(kv, "sites"),
+            "hosts": _kv_first(kv, "hosts", "ok"),
+            "pin_set": _kv_first(kv, "pin", "") == "set",
+            "problems": [p for p in _kv_first(kv, "problems", "").split(",") if p],
+            "updated": _kv_int(kv, "updated")}
+
+
+def load_siteblock_config():
+    text = _read_text_quiet(os.path.join(siteblock_dir(), "config.txt"))
+    return siteblock_config_from_text(text or "")
+
+
+def load_siteblock_status():
+    """status.txt as a dict, or None when the helper has not written one."""
+    text = _read_text_quiet(os.path.join(siteblock_dir(), "status.txt"))
+    return siteblock_status_from_text(text) if text else None
+
+
+def read_siteblock_result():
+    kv = parse_kv(_read_text_quiet(os.path.join(siteblock_dir(), "result.txt")) or "")
+    return {"id": _kv_first(kv, "id"), "result": _kv_first(kv, "result"),
+            "detail": _kv_first(kv, "detail"), "locked_until": _kv_int(kv, "locked_until"),
+            "tries_left": _kv_int(kv, "tries_left", -1)}
+
+
+def load_site_list(name):
+    """Domains of an installed list (lists\\<name>.txt); [] when missing."""
+    text = _read_text_quiet(os.path.join(lists_dir(), name + ".txt"))
+    out = []
+    for raw in (text or "").splitlines():
+        d = raw.split("#", 1)[0].strip().lower()
+        if d and valid_domain(d) and not is_protected_domain(d) and d not in out:
+            out.append(d)
+    return out
+
+
+def valid_pin(pin):
+    return (isinstance(pin, str) and len(pin) == SITEBLOCK_PIN_LEN
+            and all("0" <= c <= "9" for c in pin))
+
+
+def new_pin_problem(pin, again):
+    """'' when a new PIN can be used, else what is wrong."""
+    if not valid_pin(pin):
+        return "The PIN must be exactly %d digits." % SITEBLOCK_PIN_LEN
+    if pin != again:
+        return "The two PINs are not the same."
+    return ""
+
+
+def config_request_fields(cfg):
+    """A settings dict -> the (key, value) lines of a siteblock-config request."""
+    fields = [("mode", cfg.get("mode", "off"))]
+    days = cfg.get("days") or {}
+    for day in SITEBLOCK_DAYS:
+        fields.append((day, days.get(day) or ""))
+    for name in cfg.get("lists") or []:
+        fields.append(("list", name))
+    for site in cfg.get("sites") or []:
+        fields.append(("site", site))
+    return fields
+
+
+def format_siteblock_request(action, fields, req_id, issued=None):
+    if action not in SITEBLOCK_ACTIONS:
+        raise ValueError("bad site-blocking action %r" % (action,))
+    if not re.match(r"^[0-9a-f]{8,32}$", req_id or ""):
+        raise ValueError("bad request id")
+    if issued is None:
+        issued = int(time.time())
+    lines = ["action=%s" % action, "issued=%d" % int(issued), "id=%s" % req_id]
+    for k, v in fields:
+        v = str(v)
+        if any(c in v for c in "\r\n") or not re.match(r"^[a-z_]+$", k):
+            raise ValueError("bad request field %r" % (k,))
+        lines.append("%s=%s" % (k, v))
+    text = "\n".join(lines) + "\n"
+    if len(text.encode("utf-8")) > MAX_REQUEST_BYTES:
+        raise ValueError("request too large")
+    return text
+
+
+def _when(ts, now=None):
+    """A unix time as local 'HH:MM', 'tomorrow HH:MM' or 'Mon HH:MM'."""
+    if not ts:
+        return ""
+    now = time.time() if now is None else now
+    t, n = time.localtime(ts), time.localtime(now)
+    hhmm = "%02d:%02d" % (t.tm_hour, t.tm_min)
+    days = _day_number(t) - _day_number(n)
+    if days == 0:
+        return hhmm
+    if days == 1:
+        return "tomorrow " + hhmm
+    if 1 < days < 7:
+        return "%s %s" % (SITEBLOCK_DAY_NAMES[t.tm_wday][:3], hhmm)
+    return time.strftime("%Y-%m-%d ", t) + hhmm
+
+
+def _day_number(st):
+    """struct_time -> a day number, for 'today'/'tomorrow' comparisons."""
+    return datetime.date(st.tm_year, st.tm_mon, st.tm_mday).toordinal()
+
+
+def siteblock_status_line(st, now=None):
+    """One line for the tray menu."""
+    if st is None:
+        return "Site blocking: not set up"
+    if st.get("hosts") and st["hosts"] != "ok":
+        return "Site blocking: could not change the hosts file"
+    mode = st.get("mode")
+    reason = st.get("reason")
+    if mode not in ("always", "schedule"):
+        return "Site blocking: off"
+    if reason == "no-sites":
+        return "Site blocking: no sites chosen"
+    until = _when(st.get("until"), now)
+    if st.get("blocking"):
+        return "Sites blocked" + (" until %s" % until if until else "")
+    if reason == "allowed":
+        return "Sites allowed until %s" % _when(st.get("allow_until"), now)
+    if until:
+        return "Sites not blocked now (blocking starts %s)" % until
+    return "Sites not blocked now"
+
+
+def siteblock_menu_items(st, now=None):
+    """(show 'Allow for a while...', show 'Block again now')."""
+    now = time.time() if now is None else now
+    if st is None or st.get("mode") not in ("always", "schedule"):
+        return False, False
+    allowed = st.get("reason") == "allowed" and st.get("allow_until", 0) > now
+    return (not allowed), allowed
+
+
+def siteblock_result_message(res, now=None):
+    """'' for success, else text for the user (never contains the PIN)."""
+    res = res or {}
+    if res.get("ok"):
+        return ""
+    reason = res.get("reason")
+    if reason == "task_missing":
+        return "Helper not installed - %s." % helper_fix_hint()
+    if reason == "task_failed":
+        return "Could not start the InputToggle helper task."
+    if reason == "timeout":
+        return "The InputToggle helper did not answer. See %s" % HELPER_LOG_HINT
+    if reason == "write_failed":
+        return "Could not write the request file."
+    result = res.get("result")
+    locked = res.get("locked_until") or 0
+    if result == "wrong-pin":
+        msg = "Wrong PIN."
+        if locked:
+            msg += " Too many wrong PINs: try again after %s." % _when(locked, now)
+        elif res.get("tries_left", -1) > 0:
+            msg += " %d more tries before a 15-minute wait." % res["tries_left"]
+        return msg
+    if result == "locked":
+        return "Too many wrong PINs. Try again after %s." % _when(locked, now)
+    if result == "no-pin":
+        return "No site-blocking PIN is set yet. Open Site blocking... to choose one."
+    if result == "pin-damaged":
+        return ("The saved site-blocking PIN is damaged. To reset it, an administrator "
+                "deletes %s" % os.path.join(siteblock_dir(), "private"))
+    if result == "hosts-error":
+        return ("The settings were saved, but the hosts file could not be changed. "
+                "See %s" % HELPER_LOG_HINT)
+    if result == "invalid" and res.get("detail") == "pin-already-set":
+        return "A site-blocking PIN is already set. Use Change PIN... with the current PIN."
+    if result == "invalid" and res.get("detail") == "protected-site":
+        return "Microsoft sites cannot be blocked this way (Windows would undo the hosts file)."
+    if result == "invalid":
+        return "The helper refused the request (%s)." % (res.get("detail") or "invalid")
+    return "Site blocking failed (%s). See %s" % (result or "no answer", HELPER_LOG_HINT)
 
 
 # ========================================================================
@@ -1474,7 +1873,11 @@ def _run_schtasks(args, timeout):
 
 
 def apply_task_exists(timeout=15):
-    rc, _out = _run_schtasks(["/query", "/tn", TASK_NAME], timeout)
+    return task_exists(TASK_NAME, timeout)
+
+
+def task_exists(name, timeout=15):
+    rc, _out = _run_schtasks(["/query", "/tn", name], timeout)
     return rc == 0
 
 
@@ -1668,6 +2071,68 @@ def enable_all_core(selected_ids=(), fallback=True, **kw):
             "reason": "nothing", "fallback": False}
 
 
+def perform_siteblock_request(action, fields, timeout=SITEBLOCK_RESULT_TIMEOUT_S, _run=None,
+                              _sleep=None, _read=None, poll=0.3, run_timeout=20.0):
+    """Hand one site-blocking request to the helper (through the Apply task)
+    and wait for its answer in siteblock\\result.txt, matched by a random id.
+
+    The request may carry the PIN, so request.txt is deleted afterwards in
+    every case and the PIN is never logged. Returns a dict: ok, result
+    (the helper's answer: ok, wrong-pin, locked, no-pin, invalid,
+    hosts-error, error), detail, locked_until, tries_left, reason (local
+    failures: write_failed, task_missing, task_failed, timeout), rc,
+    task_missing."""
+    run = _run or run_apply_task
+    sleep = _sleep or time.sleep
+    read = _read or read_siteblock_result
+    res = {"ok": False, "action": action, "result": "", "detail": "", "reason": "",
+           "locked_until": 0, "tries_left": -1, "rc": None, "task_missing": False}
+    req_id = os.urandom(8).hex()
+    try:
+        text = format_siteblock_request(action, fields, req_id)
+        atomic_write(request_path(), text)
+    except Exception as e:
+        log().error("site-blocking request not written: %s", type(e).__name__)
+        res["reason"] = "write_failed"
+        return res
+    try:
+        rc, out = run(run_timeout)
+        res["rc"] = rc
+        if rc != 0:
+            res["task_missing"] = not apply_task_exists()
+            res["reason"] = "task_missing" if res["task_missing"] else "task_failed"
+            log().info("site blocking %s: task rc=%s %s", action, rc, (out or "").strip()[:200])
+            return res
+        deadline = time.monotonic() + timeout
+        while True:
+            sleep(poll)
+            r = read()
+            if r.get("id") == req_id:
+                res.update(result=r.get("result", ""), detail=r.get("detail", ""),
+                           locked_until=r.get("locked_until", 0),
+                           tries_left=r.get("tries_left", -1),
+                           ok=(r.get("result") == "ok"))
+                break
+            if time.monotonic() >= deadline:
+                res["reason"] = "timeout"
+                break
+        log().info("site blocking %s -> %s%s", action, res["result"] or res["reason"],
+                   (" (%s)" % res["detail"]) if res["detail"] else "")
+        return res
+    finally:
+        if not _remove_request():
+            _blank_request()
+
+
+def _blank_request():
+    """request.txt could not be deleted: at least empty it (it holds the PIN)."""
+    try:
+        with open(request_path(), "w", encoding="ascii"):
+            pass
+    except OSError as e:
+        log().warning("could not empty the request file either: %s", type(e).__name__)
+
+
 # ========================================================================
 # Tray icons (two states). Order: the icons bundled with the release (made
 # at build time), then icons drawn here with Pillow (running from source),
@@ -1791,6 +2256,7 @@ SPI_GETWORKAREA = 0x0030
 
 IDM_TOGGLE, IDM_ENABLE_ALL, IDM_SETTINGS, IDM_LOGS, IDM_EXIT = 1, 2, 3, 4, 5
 IDM_STATUS, IDM_STATUS2 = 10, 11
+IDM_SB_STATUS, IDM_SB_ALLOW, IDM_SB_RESUME, IDM_SB_SETTINGS = 20, 21, 22, 23
 HOTKEY_ID = 0xA11
 TRAY_RETRY_ID = 0x7A1
 
@@ -2374,6 +2840,20 @@ class Win32App(object):
             _u32.AppendMenuW(hmenu, MF_STRING | (MF_GRAYED if busy else 0),
                              IDM_ENABLE_ALL, "Re-enable everything InputToggle disabled")
             _u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            try:
+                sb = load_siteblock_status()
+            except Exception:
+                sb = None
+            show_allow, show_resume = siteblock_menu_items(sb)
+            _u32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_SB_STATUS,
+                             siteblock_status_line(sb))
+            if show_resume:
+                _u32.AppendMenuW(hmenu, MF_STRING, IDM_SB_RESUME, "Block the sites again now")
+            if show_allow:
+                _u32.AppendMenuW(hmenu, MF_STRING, IDM_SB_ALLOW,
+                                 "Allow blocked sites for a while...")
+            _u32.AppendMenuW(hmenu, MF_STRING, IDM_SB_SETTINGS, "Site blocking...")
+            _u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             _u32.AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS, "Settings...")
             _u32.AppendMenuW(hmenu, MF_STRING, IDM_LOGS, "Open log folder")
             _u32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -2390,7 +2870,7 @@ class Win32App(object):
                                       x, y, 0, hwnd, None)
             _u32.PostMessageW(hwnd, WM_NULL, 0, 0)  # per remarks
             # give the foreground back unless the choice opens a window itself
-            if (cmd in (0, IDM_TOGGLE, IDM_ENABLE_ALL, IDM_EXIT) and prev
+            if (cmd in (0, IDM_TOGGLE, IDM_ENABLE_ALL, IDM_SB_RESUME, IDM_EXIT) and prev
                     and prev != hwnd and _u32.IsWindow(prev)):
                 _u32.SetForegroundWindow(prev)
         finally:
@@ -2401,6 +2881,12 @@ class Win32App(object):
             self.ctl.trigger_enable_all()
         elif cmd == IDM_SETTINGS:
             self.ctl.request_open_settings()
+        elif cmd == IDM_SB_SETTINGS:
+            self.ctl.request_siteblock_window()
+        elif cmd == IDM_SB_ALLOW:
+            self.ctl.request_allow_dialog()
+        elif cmd == IDM_SB_RESUME:
+            self.ctl.trigger_siteblock_resume()
         elif cmd == IDM_LOGS:
             self.ctl.open_log_folder()
         elif cmd == IDM_EXIT:
@@ -3125,6 +3611,538 @@ class SettingsWindow(object):
 
 
 # ========================================================================
+# Site blocking windows (Tk, main thread only). Requests run on worker
+# threads through Controller.siteblock_request; results come back to the Tk
+# thread through Controller.call_on_tk.
+# ========================================================================
+SITEBLOCK_INTRO = ("Blocks websites on this PC for every Windows account, by listing them "
+                   "in the Windows hosts file. Changing these settings, or allowing the "
+                   "sites for a while, needs the 4-digit site-blocking PIN.")
+SITEBLOCK_LIMITS = ("Works in the usual browsers and apps. It does not stop an administrator "
+                    "(who can edit the hosts file), a VPN or proxy, a browser set to its own "
+                    "DNS service, or another device. Microsoft Copilot cannot be blocked this "
+                    "way. A page that is already open can keep working until it is reloaded.")
+NEW_PIN_TEXT = ("Choose a 4-digit PIN. It is needed to change site blocking and to allow "
+                "the blocked sites for a while. Keep it from the people the sites are "
+                "blocked for.")
+
+
+def _apply_window_icon(top):
+    icon = bundled_icon(APP_ICON_NAME)
+    if icon:
+        try:
+            top.iconbitmap(icon)
+        except Exception:
+            pass
+
+
+def _tk_scale(top):
+    try:
+        return max(1.0, float(top.tk.call("tk", "scaling")) / (96.0 / 72.0))
+    except Exception:
+        return 1.0
+
+
+class PinDialog(object):
+    """Asks for one or more 4-digit PINs (and optionally a duration), then
+    runs submit(pins, choice) on a worker thread. submit returns '' on
+    success (the dialog closes, then on_success runs on the Tk thread) or a
+    message, which the dialog shows while it stays open. The PIN fields are
+    cleared after every attempt; the PIN is never logged."""
+
+    def __init__(self, ctl, title, intro, labels, submit, button="OK", choices=None,
+                 on_success=None, parent=None):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.ctl = ctl
+        self.submit = submit
+        self.on_success = on_success
+        self.busy = False
+        self.closed = False
+        self.top = tk.Toplevel(parent if parent is not None else ctl.root)
+        self.top.withdraw()
+        self.top.title(title)
+        self.top.resizable(False, False)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        _apply_window_icon(self.top)
+        if parent is not None:
+            try:
+                self.top.transient(parent)
+            except Exception:
+                pass
+        s = _tk_scale(self.top)
+        px = lambda n: int(round(n * s))      # noqa: E731
+        frm = ttk.Frame(self.top, padding=px(12))
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=intro, justify="left", wraplength=px(380)).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(8)))
+        vcmd = (self.top.register(self._digits_only), "%P")
+        self.vars, self.entries = [], []
+        for i, label in enumerate(labels):
+            ttk.Label(frm, text=label).grid(row=1 + i, column=0, sticky="w",
+                                            padx=(0, px(8)), pady=px(3))
+            var = tk.StringVar()
+            ent = ttk.Entry(frm, textvariable=var, show="*", width=8, validate="key",
+                            validatecommand=vcmd)
+            ent.grid(row=1 + i, column=1, sticky="w", pady=px(3))
+            self.vars.append(var)
+            self.entries.append(ent)
+        row = 1 + len(labels)
+        self.choice_values = None
+        if choices:
+            label, items, default = choices
+            self.choice_values = [v for v, _t in items]
+            self.choice_texts = [t for _v, t in items]
+            self.var_choice = tk.StringVar(value=self.choice_texts[default])
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w",
+                                            padx=(0, px(8)), pady=px(3))
+            ttk.Combobox(frm, textvariable=self.var_choice, values=self.choice_texts,
+                         state="readonly", width=14).grid(row=row, column=1, sticky="w",
+                                                          pady=px(3))
+            row += 1
+        self.var_msg = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=self.var_msg, foreground="#b03030", justify="left",
+                  wraplength=px(380)).grid(row=row, column=0, columnspan=2, sticky="w",
+                                           pady=(px(6), 0))
+        btns = ttk.Frame(frm)
+        btns.grid(row=row + 1, column=0, columnspan=2, sticky="e", pady=(px(10), 0))
+        ttk.Button(btns, text="Cancel", command=self.close).pack(side="right")
+        self.btn_ok = ttk.Button(btns, text=button, command=self.on_ok)
+        self.btn_ok.pack(side="right", padx=px(6))
+        self.top.bind("<Return>", lambda e: self.on_ok())
+        self.top.bind("<Escape>", lambda e: self.close())
+
+    @staticmethod
+    def _digits_only(proposed):
+        return len(proposed) <= SITEBLOCK_PIN_LEN and all("0" <= c <= "9" for c in proposed)
+
+    def show(self):
+        self.top.deiconify()
+        self.top.lift()
+        self.top.focus_force()
+        if self.entries:
+            self.entries[0].focus_set()
+
+    def _choice(self):
+        if self.choice_values is None:
+            return None
+        try:
+            return self.choice_values[self.choice_texts.index(self.var_choice.get())]
+        except ValueError:
+            return self.choice_values[0]
+
+    def on_ok(self):
+        if self.busy or self.closed:
+            return
+        pins = [v.get() for v in self.vars]
+        if not all(valid_pin(p) for p in pins):
+            self.var_msg.set("Enter %d digits in each box." % SITEBLOCK_PIN_LEN)
+            return
+        choice = self._choice()
+        self.busy = True
+        self.btn_ok.state(["disabled"])
+        self.var_msg.set("Please wait...")
+
+        def work():
+            try:
+                msg = self.submit(pins, choice)
+            except Exception as e:
+                log().error("site-blocking request failed: %s", type(e).__name__)
+                msg = "Something went wrong (%s)." % type(e).__name__
+            self.ctl.call_on_tk(lambda: self._done(msg))
+
+        if self.ctl.start_worker(work, "siteblock") is None:
+            self._done("Could not start a worker thread. Try again.")
+
+    def _done(self, msg):
+        self.busy = False
+        if not msg:
+            self.close()
+            if self.on_success is not None:
+                try:
+                    self.on_success()
+                except Exception:
+                    log().exception("site-blocking follow-up failed")
+            return
+        if self.closed:
+            return
+        self.var_msg.set(msg)
+        for v in self.vars:
+            v.set("")
+        try:
+            self.btn_ok.state(["!disabled"])
+            if self.entries:
+                self.entries[0].focus_set()
+        except Exception:
+            pass
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for v in self.vars:
+            v.set("")
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+
+class SiteBlockWindow(object):
+    """Site-blocking settings: when (off / always / a weekly schedule) and
+    which sites (the installed lists plus the user's own). Anyone can look;
+    saving needs the PIN (the first save asks for a new one)."""
+
+    def __init__(self, ctl):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.ctl = ctl
+        self.pin = None             # kept in memory only while this window is open
+        self.dialog = None
+        self.closed = False
+        self.last_res = None
+        cfg = load_siteblock_config()
+        status = load_siteblock_status()
+        fresh = (cfg["mode"] == "off" and not cfg["lists"] and not cfg["sites"])
+        self.top = tk.Toplevel(ctl.root)
+        self.top.withdraw()
+        self.top.title("InputToggle - Site blocking")
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        _apply_window_icon(self.top)
+        self.scale = _tk_scale(self.top)
+        self.var_mode = tk.StringVar(value=cfg["mode"])
+        self.day_vars = []
+        for day in SITEBLOCK_DAYS:
+            w = split_window(cfg["days"].get(day))
+            self.day_vars.append((tk.BooleanVar(value=bool(w)),
+                                  tk.StringVar(value=w[0] if w else DEFAULT_WINDOW[0]),
+                                  tk.StringVar(value=w[1] if w else DEFAULT_WINDOW[1])))
+        self.list_vars = {}
+        for name, _label in SITEBLOCK_LISTS:
+            # a fresh setup starts with the AI-chatbot list ticked
+            self.list_vars[name] = tk.BooleanVar(value=(name in cfg["lists"]) or fresh)
+        self.var_status = tk.StringVar(value=siteblock_status_line(status))
+        self.var_msg = tk.StringVar(value="")
+        self._build(cfg)
+        self._sync()
+        self._fit()
+        self.top.after(30000, self._tick)
+
+    def _px(self, n):
+        return int(round(n * self.scale))
+
+    def _build(self, cfg):
+        tk, ttk = self.tk, self.ttk
+        px = self._px
+        frm = ttk.Frame(self.top, padding=px(10))
+        frm.pack(fill="both", expand=True)
+        wrap = px(700)
+        ttk.Label(frm, text=SITEBLOCK_INTRO, justify="left", wraplength=wrap).pack(anchor="w")
+        ttk.Label(frm, textvariable=self.var_status, justify="left",
+                  font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(px(6), 0))
+
+        cols = ttk.Frame(frm)
+        cols.pack(fill="both", expand=True, pady=(px(8), 0))
+        when = ttk.LabelFrame(cols, text="When to block", padding=px(8))
+        when.pack(side="left", fill="y", anchor="n")
+        for value, text in (("off", "Off (block nothing)"), ("always", "Always"),
+                            ("schedule", "At these times, every week:")):
+            ttk.Radiobutton(when, text=text, value=value, variable=self.var_mode,
+                            command=self._sync).pack(anchor="w")
+        grid = ttk.Frame(when)
+        grid.pack(anchor="w", padx=(px(20), 0), pady=(px(4), 0))
+        self.day_widgets = []
+        for i in range(len(SITEBLOCK_DAYS)):
+            en, start, end = self.day_vars[i]
+            cb = ttk.Checkbutton(grid, text=SITEBLOCK_DAY_NAMES[i], variable=en,
+                                 command=self._sync)
+            cb.grid(row=i, column=0, sticky="w", pady=px(1))
+            ttk.Label(grid, text="from").grid(row=i, column=1, padx=px(4))
+            c1 = ttk.Combobox(grid, textvariable=start, values=TIME_CHOICES[:-1], width=6,
+                              state="readonly")
+            c1.grid(row=i, column=2)
+            ttk.Label(grid, text="to").grid(row=i, column=3, padx=px(4))
+            c2 = ttk.Combobox(grid, textvariable=end, values=TIME_CHOICES[1:], width=6,
+                              state="readonly")
+            c2.grid(row=i, column=4)
+            self.day_widgets.append((cb, c1, c2))
+        self.btn_copy = ttk.Button(grid, text="Copy Monday to Tuesday-Friday",
+                                   command=self._copy_monday)
+        self.btn_copy.grid(row=len(SITEBLOCK_DAYS), column=0, columnspan=5, sticky="w",
+                           pady=(px(6), 0))
+        ttk.Label(when, text="22:00 to 07:00 runs past midnight.", foreground="#555555").pack(
+            anchor="w", padx=(px(20), 0), pady=(px(4), 0))
+
+        sites = ttk.LabelFrame(cols, text="Sites to block", padding=px(8))
+        sites.pack(side="left", fill="both", expand=True, padx=(px(8), 0))
+        for name, label in SITEBLOCK_LISTS:
+            n = len(load_site_list(name))
+            row = ttk.Frame(sites)
+            row.pack(fill="x")
+            text = ("%s (%d sites: ChatGPT, Gemini, Claude, Grok, DeepSeek, ...)" % (label, n)
+                    if n else "%s (list file missing)" % label)
+            ttk.Checkbutton(row, text=text, variable=self.list_vars[name]).pack(side="left")
+            ttk.Button(row, text="Show", width=6,
+                       command=lambda nm=name, lb=label: self._show_list(nm, lb)).pack(
+                side="right", padx=(px(6), 0))
+        ttk.Label(sites, text="More sites, one per line (for example: example.com):").pack(
+            anchor="w", pady=(px(8), px(2)))
+        box = ttk.Frame(sites)
+        box.pack(fill="both", expand=True)
+        sb = ttk.Scrollbar(box, orient="vertical")
+        sb.pack(side="right", fill="y")
+        self.txt_sites = tk.Text(box, width=40, height=7, wrap="none", undo=True,
+                                 font="TkDefaultFont", yscrollcommand=sb.set)
+        sb.configure(command=self.txt_sites.yview)
+        self.txt_sites.pack(side="left", fill="both", expand=True)
+        if cfg["sites"]:
+            self.txt_sites.insert("1.0", "\n".join(cfg["sites"]))
+        ttk.Label(sites, text="www. is added for a site like example.com.",
+                  foreground="#555555").pack(anchor="w", pady=(px(4), 0))
+
+        ttk.Label(frm, text=SITEBLOCK_LIMITS, foreground="#555555", justify="left",
+                  wraplength=wrap).pack(anchor="w", pady=(px(8), 0))
+        self.lbl_msg = ttk.Label(frm, textvariable=self.var_msg, foreground="#b03030",
+                                 justify="left", wraplength=wrap)
+        self.lbl_msg.pack(anchor="w", fill="x", pady=(px(6), 0))
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x", pady=(px(8), 0))
+        ttk.Button(btns, text="Close", command=self.close).pack(side="right")
+        self.btn_save = ttk.Button(btns, text="Save", command=self.on_save)
+        self.btn_save.pack(side="right", padx=px(6))
+        ttk.Button(btns, text="Change PIN...", command=self.on_change_pin).pack(side="left")
+
+    def _fit(self):
+        top = self.top
+        top.update_idletasks()
+        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+        wa = work_area()
+        if wa:
+            w = min(w, (wa[2] - wa[0]) - self._px(32))
+            h = min(h, (wa[3] - wa[1]) - self._px(64))
+        top.minsize(min(w, self._px(560)), min(h, self._px(420)))
+        top.geometry("%dx%d" % (w, h))
+        self.layout = {"req_w": top.winfo_reqwidth(), "req_h": top.winfo_reqheight(),
+                       "win_w": w, "win_h": h}
+
+    def _sync(self):
+        sched = self.var_mode.get() == "schedule"
+        for i, (cb, c1, c2) in enumerate(self.day_widgets):
+            cb.state(["!disabled"] if sched else ["disabled"])
+            on = sched and bool(self.day_vars[i][0].get())
+            for c in (c1, c2):
+                c.configure(state="readonly" if on else "disabled")
+        self.btn_copy.state(["!disabled"] if sched else ["disabled"])
+
+    def _copy_monday(self):
+        en, start, end = (v.get() for v in self.day_vars[0])
+        for i in range(1, 5):
+            self.day_vars[i][0].set(en)
+            self.day_vars[i][1].set(start)
+            self.day_vars[i][2].set(end)
+        self._sync()
+
+    def _show_list(self, name, label):
+        tk, ttk = self.tk, self.ttk
+        top = tk.Toplevel(self.top)
+        top.title("%s - sites" % label)
+        _apply_window_icon(top)
+        try:
+            top.transient(self.top)
+        except Exception:
+            pass
+        sites = load_site_list(name)
+        frm = ttk.Frame(top, padding=self._px(8))
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="%d sites (www. is blocked too where it applies):" % len(sites)).pack(
+            anchor="w")
+        txt = tk.Text(frm, width=36, height=min(20, max(4, len(sites))), wrap="none",
+                      font="TkDefaultFont")
+        txt.insert("1.0", "\n".join(sites) or "(list file missing: %s)"
+                   % os.path.join(lists_dir(), name + ".txt"))
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True, pady=(self._px(4), 0))
+        ttk.Button(frm, text="Close", command=top.destroy).pack(anchor="e", pady=(self._px(6), 0))
+
+    def _message(self, text, ok=False):
+        self.var_msg.set(text)
+        try:
+            self.lbl_msg.configure(foreground="#2e7d32" if ok else "#b03030")
+        except Exception:
+            pass
+
+    def refresh_status(self):
+        if not self.closed:
+            self.var_status.set(siteblock_status_line(load_siteblock_status()))
+
+    def _tick(self):
+        if self.closed:
+            return
+        self.refresh_status()
+        self.top.after(30000, self._tick)
+
+    def collect(self):
+        """(settings dict, '') from the window, or (None, what is wrong)."""
+        mode = self.var_mode.get()
+        days = {}
+        for i, day in enumerate(SITEBLOCK_DAYS):
+            en, start, end = self.day_vars[i]
+            if en.get():
+                w, why = window_value(start.get(), end.get())
+                if not w:
+                    return None, "%s: %s." % (SITEBLOCK_DAY_NAMES[i], why)
+                days[day] = w
+            else:
+                days[day] = ""
+        if mode == "schedule" and not any(days.values()):
+            return None, "Tick at least one day for the schedule, or choose Always."
+        lists = [name for name, _l in SITEBLOCK_LISTS if self.list_vars[name].get()]
+        sites, problems = parse_sites_text(self.txt_sites.get("1.0", "end"))
+        if problems:
+            return None, "Check the sites: " + "; ".join(problems[:3])
+        if mode != "off" and not lists and not sites:
+            return None, "Tick a list or add a site to block."
+        return {"mode": mode, "days": days, "lists": lists, "sites": sites}, ""
+
+    def _open(self, dialog):
+        if self.dialog is not None and not self.dialog.closed:
+            self.dialog.close()
+        self.dialog = dialog
+        dialog.show()
+
+    def on_save(self):
+        cfg, why = self.collect()
+        if cfg is None:
+            self._message(why)
+            return
+        fields = config_request_fields(cfg)
+        st = load_siteblock_status()
+        self._message("")
+        if st is not None and not st.get("pin_set"):
+            self._open(PinDialog(self.ctl, "Choose a site-blocking PIN", NEW_PIN_TEXT,
+                                 ["New PIN:", "New PIN again:"],
+                                 lambda pins, _c: self._create_pin_and_save(pins, fields),
+                                 button="Save", on_success=self._saved, parent=self.top))
+            return
+        if self.pin:
+            self.btn_save.state(["disabled"])
+            self._message("Saving...", ok=True)
+            pin = self.pin
+
+            def work():
+                msg = self._save(pin, fields)
+                self.ctl.call_on_tk(lambda: self._after_quick_save(msg, fields))
+
+            if self.ctl.start_worker(work, "siteblock") is None:
+                self.btn_save.state(["!disabled"])
+                self._message("Could not start a worker thread. Try again.")
+            return
+        self._open(PinDialog(self.ctl, "Site-blocking PIN",
+                             "Enter the site-blocking PIN to save these settings.", ["PIN:"],
+                             lambda pins, _c: self._save(pins[0], fields), button="Save",
+                             on_success=self._saved, parent=self.top))
+
+    def _after_quick_save(self, msg, fields):
+        if self.closed:
+            return
+        self.btn_save.state(["!disabled"])
+        if msg:
+            # e.g. the PIN was changed elsewhere: ask for it again
+            self.pin = None
+            self._open(PinDialog(self.ctl, "Site-blocking PIN", msg + " Enter the PIN to save.",
+                                 ["PIN:"], lambda pins, _c: self._save(pins[0], fields),
+                                 button="Save", on_success=self._saved, parent=self.top))
+            return
+        self._saved()
+
+    def _save(self, pin, fields):
+        """Worker thread. '' when the helper accepted the settings."""
+        res = self.ctl.siteblock_request("siteblock-config", [("pin", pin)] + fields)
+        self.last_res = res
+        if res.get("ok") or res.get("result") == "hosts-error":
+            self.pin = pin
+            return ""
+        return siteblock_result_message(res)
+
+    def _create_pin_and_save(self, pins, fields):
+        problem = new_pin_problem(pins[0], pins[1])
+        if problem:
+            return problem
+        res = self.ctl.siteblock_request("siteblock-pin", [("new_pin", pins[0])])
+        if not res.get("ok"):
+            return siteblock_result_message(res)
+        self.pin = pins[0]
+        return self._save(pins[0], fields)
+
+    def _saved(self):
+        if self.closed:
+            return
+        self.refresh_status()
+        res = self.last_res or {}
+        if res.get("result") == "hosts-error":
+            self._message(siteblock_result_message(res))
+        else:
+            self._message("Saved. " + siteblock_status_line(load_siteblock_status()) + ".",
+                          ok=True)
+        self.ctl.app.post(MSG_REFRESH)
+
+    def on_change_pin(self):
+        st = load_siteblock_status()
+        if st is not None and not st.get("pin_set"):
+            self._open(PinDialog(self.ctl, "Choose a site-blocking PIN", NEW_PIN_TEXT,
+                                 ["New PIN:", "New PIN again:"], self._set_first_pin,
+                                 button="Set PIN", parent=self.top,
+                                 on_success=lambda: self._message("The PIN was set.", ok=True)))
+            return
+        self._open(PinDialog(self.ctl, "Change the site-blocking PIN",
+                             "Enter the current PIN, then the new one twice.",
+                             ["Current PIN:", "New PIN:", "New PIN again:"], self._change_pin,
+                             button="Change", parent=self.top,
+                             on_success=lambda: self._message("The PIN was changed.", ok=True)))
+
+    def _set_first_pin(self, pins, _choice):
+        problem = new_pin_problem(pins[0], pins[1])
+        if problem:
+            return problem
+        res = self.ctl.siteblock_request("siteblock-pin", [("new_pin", pins[0])])
+        if res.get("ok"):
+            self.pin = pins[0]
+            return ""
+        return siteblock_result_message(res)
+
+    def _change_pin(self, pins, _choice):
+        problem = new_pin_problem(pins[1], pins[2])
+        if problem:
+            return problem
+        res = self.ctl.siteblock_request("siteblock-pin", [("pin", pins[0]),
+                                                           ("new_pin", pins[1])])
+        if res.get("ok"):
+            self.pin = pins[1]
+            return ""
+        return siteblock_result_message(res)
+
+    def show(self):
+        self.top.deiconify()
+        self.top.lift()
+        self.top.focus_force()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.pin = None
+        if self.dialog is not None:
+            self.dialog.close()
+        self.ctl.on_siteblock_closed(self)
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+
+# ========================================================================
 # Controller: main-thread Tk orchestration + worker dispatch + CRD poll.
 # ========================================================================
 class Controller(object):
@@ -3166,6 +4184,8 @@ class Controller(object):
         self._rereg_seq = 0
         self._rereg_reqs = {}
         self.settings_win = None
+        self.siteblock_win = None
+        self.tray_dialog = None                    # PinDialog opened from the tray menu
         self.helper_ok = None                      # None = not checked yet
         self._crd = CrdTracker(end_after=3)
         self._crd_active = False
@@ -3273,6 +4293,12 @@ class Controller(object):
             self._shutdown()
         elif kind == "exit_ready":
             self._finish_shutdown()
+        elif kind == "open_siteblock":
+            self._open_siteblock()
+        elif kind == "open_allow":
+            self._open_allow()
+        elif kind == "call":
+            item[1]()
 
     def _open_settings(self):
         if self._shutting_down:
@@ -3304,6 +4330,14 @@ class Controller(object):
             except Exception:
                 pass
             self.settings_win = None
+        for win in (self.siteblock_win, self.tray_dialog):
+            if win is not None:
+                try:
+                    win.close()
+                except Exception:
+                    pass
+        self.siteblock_win = None
+        self.tray_dialog = None
         t = self.start_worker(self._exit_worker, "exit", daemon=False)
         self._exit_thread = t
         if t is None:
@@ -3531,6 +4565,92 @@ class Controller(object):
 
     def request_quit(self):
         self.q.put(("quit",))
+
+    def call_on_tk(self, fn):
+        """Run fn() on the Tk thread (from any thread)."""
+        self.q.put(("call", fn))
+
+    # ---- site blocking (menu commands arrive on the win32 thread) ---------
+    def request_siteblock_window(self):
+        self.q.put(("open_siteblock",))
+
+    def request_allow_dialog(self):
+        self.q.put(("open_allow",))
+
+    def siteblock_request(self, action, fields):
+        """Worker thread: one site-blocking request through the helper task,
+        serialized with device operations (both use request.txt)."""
+        with self._op_lock:
+            res = perform_siteblock_request(action, fields)
+        if res.get("task_missing"):
+            self.helper_ok = False
+        elif res.get("rc") == 0:
+            self.helper_ok = True
+        self.app.post(MSG_REFRESH)
+        return res
+
+    def _open_siteblock(self):
+        if self._shutting_down:
+            return
+        if self.siteblock_win is not None:
+            try:
+                self.siteblock_win.show()
+                return
+            except Exception:
+                self.siteblock_win = None
+        try:
+            self.siteblock_win = SiteBlockWindow(self)
+            self.siteblock_win.show()
+        except Exception:
+            log().exception("open site blocking failed")
+            self.siteblock_win = None
+
+    def on_siteblock_closed(self, win):
+        if self.siteblock_win is win:
+            self.siteblock_win = None
+
+    def _open_allow(self):
+        if self._shutting_down:
+            return
+        st = load_siteblock_status()
+        if st is None or not st.get("pin_set"):
+            self._open_siteblock()
+            return
+        if self.tray_dialog is not None and not self.tray_dialog.closed:
+            self.tray_dialog.show()
+            return
+
+        def submit(pins, minutes):
+            res = self.siteblock_request("siteblock-allow",
+                                         [("pin", pins[0]), ("minutes", str(minutes))])
+            if not res.get("ok"):
+                return siteblock_result_message(res)
+            now_st = load_siteblock_status() or {}
+            self.post_message("The blocked sites are allowed until %s."
+                              % _when(now_st.get("allow_until")))
+            return ""
+
+        self.tray_dialog = PinDialog(
+            self, "Allow blocked sites",
+            "Enter the site-blocking PIN to allow the blocked sites for a while. "
+            "They are blocked again by themselves when the time is up.",
+            ["PIN:"], submit, button="Allow", choices=("For:", ALLOW_CHOICES, 2))
+        self.tray_dialog.show()
+
+    def trigger_siteblock_resume(self):
+        """'Block sites again now': ends an allowance; needs no PIN."""
+        def work():
+            try:
+                res = self.siteblock_request("siteblock-resume", [])
+                if res.get("ok"):
+                    self.post_message("The sites are blocked again.")
+                else:
+                    self.post_message(siteblock_result_message(res), True)
+            except Exception:
+                log().exception("site-blocking resume failed")
+
+        if self.start_worker(work, "siteblock-resume") is None:
+            self.post_message("Could not start a worker thread (low memory?). Try again.", True)
 
     def notify_devices_changed(self):
         self.q.put(("refresh_tree",))
@@ -3798,14 +4918,23 @@ def selftest_settings():
         def suspend_hotkey(self, flag):
             suspend_calls.append(flag)
 
+        def on_siteblock_closed(self, w):
+            pass
+
     try:
-        win = SettingsWindow(_Ctl(root))
+        ctl = _Ctl(root)
+        win = SettingsWindow(ctl)
         n_groups = len(win.tree.get_children(""))
         lay = dict(win.layout)
         mapped = bool(win.top.winfo_ismapped()) or bool(root.winfo_ismapped())
         state = str(win.top.state())
         flat = list(win.flat or [])
         win.close(resume_hotkey=False)
+        sbw = SiteBlockWindow(ctl)
+        sb_lay = dict(sbw.layout)
+        sb_mapped = bool(sbw.top.winfo_ismapped())
+        sb_collect = sbw.collect()
+        sbw.close()
         root.update_idletasks()
         root.destroy()
     except Exception as e:
@@ -3835,6 +4964,12 @@ def selftest_settings():
         problems.append("unexpected warning for a mouse-only selection: %r" % (w_mice,))
     if suspend_calls:
         problems.append("hotkey suspend was called")
+    if sb_mapped:
+        problems.append("site-blocking window was mapped")
+    if sb_lay.get("req_w", 0) > sb_lay.get("win_w", 0) or sb_lay.get("req_h", 0) > sb_lay.get("win_h", 0):
+        problems.append("site-blocking content does not fit: %r" % (sb_lay,))
+    if sb_collect[0] is None and "Tick" not in sb_collect[1]:
+        problems.append("site-blocking settings did not validate: %s" % sb_collect[1])
     detail = ("Settings built withdrawn; %d device groups; content %dx%d px in a "
               "%dx%d px window (max %dx%d, tk scaling %.2f)"
               % (n_groups, lay.get("req_w", 0), lay.get("req_h", 0), lay.get("win_w", 0),
@@ -3842,6 +4977,7 @@ def selftest_settings():
                  lay.get("tk_scaling", 0.0)))
     if problems:
         return False, detail + "; " + "; ".join(problems)
+    detail += "; site blocking %dx%d px" % (sb_lay.get("req_w", 0), sb_lay.get("req_h", 0))
     return True, detail + "; layout fits; warnings ok"
 
 
@@ -4024,8 +5160,26 @@ def selftest_readonly():
         info("helper exe %s: %s" % (helper, "found" if os.path.isfile(helper) else "missing"))
     else:
         info("bundled icons: not used when running from source")
+    try:
+        req = format_siteblock_request("siteblock-config", config_request_fields(
+            {"mode": "schedule", "days": {"mon": "15:00-19:00"}, "lists": ["ai-chatbots"],
+             "sites": ["example.com"]}), "0123456789abcdef")
+        kv = parse_kv(req)
+        check("site-blocking request format",
+              _kv_first(kv, "action") == "siteblock-config" and kv.get("site") == ["example.com"]
+              and _kv_first(kv, "mon") == "15:00-19:00" and "pin" not in kv)
+    except Exception as e:
+        check("site-blocking request format", False, repr(e))
     # informational only: a build server or a fresh PC has no task
     info("helper task %s installed: %s" % (TASK_NAME, apply_task_exists()))
+    info("site-blocking task %s visible: %s" % (SITEBLOCK_TASK_NAME,
+                                                task_exists(SITEBLOCK_TASK_NAME)))
+    try:
+        info("site blocking: %s" % siteblock_status_line(load_siteblock_status()))
+        for name, label in SITEBLOCK_LISTS:
+            info("site list %s: %d sites" % (name, len(load_site_list(name))))
+    except Exception as e:
+        info("site blocking: unreadable (%r)" % (e,))
     try:
         run = get_run_on_logon()
     except Exception:
@@ -4130,6 +5284,30 @@ def cli_status():
     sel = load_settings().get("devices", [])
     if sel:
         say("Currently selected to switch: %d device(s)" % len(sel))
+    return 0
+
+
+def cli_siteblock_status():
+    st = load_siteblock_status()
+    cfg = load_siteblock_config()
+    say("InputToggle site blocking")
+    say("=" * 64)
+    say("State:    %s" % siteblock_status_line(st))
+    if st is not None:
+        changed = (time.strftime("%Y-%m-%d %H:%M", time.localtime(st["updated"]))
+                   if st.get("updated") else "-")
+        say("Hosts:    %s; PIN %s; last change %s" % (
+            st.get("hosts"), "set" if st.get("pin_set") else "not set", changed))
+        if st.get("problems"):
+            say("Problems: %s" % ", ".join(st["problems"]))
+    say("Mode:     %s" % cfg["mode"])
+    for i, day in enumerate(SITEBLOCK_DAYS):
+        if cfg["days"].get(day):
+            say("          %-9s %s" % (SITEBLOCK_DAY_NAMES[i], cfg["days"][day]))
+    say("Lists:    %s" % (", ".join("%s (%d sites)" % (n, len(load_site_list(n)))
+                                    for n in cfg["lists"]) or "none"))
+    say("Sites:    %s" % (", ".join(cfg["sites"]) or "none"))
+    say("Folder:   %s" % siteblock_dir())
     return 0
 
 
@@ -4285,8 +5463,9 @@ def _arg_value(args, name, default=None):
 
 # Modes whose only effect is output: the ones --out may be combined with. None
 # of them starts the tray application or takes the single-instance mutex.
-OUTPUT_MODES = ("--version", "--status", "--selftest", "--selftest-hotkey",
-                "--selftest-tray", "--selftest-settings", "--selftest-controller")
+OUTPUT_MODES = ("--version", "--status", "--siteblock-status", "--selftest",
+                "--selftest-hotkey", "--selftest-tray", "--selftest-settings",
+                "--selftest-controller")
 
 
 def main(argv=None):
@@ -4301,7 +5480,8 @@ def main(argv=None):
             return 2
         if not any(m in args for m in OUTPUT_MODES):
             # never let --out start the tray application or change a device
-            say("ERROR: --out can only be used with --version, --status or --selftest")
+            say("ERROR: --out can only be used with --version, --status, "
+                "--siteblock-status or --selftest")
             OUTPUT.write_to(out_path)
             return 2
     try:
@@ -4336,6 +5516,8 @@ def _run_cli(args):
         pass
     if "--status" in args:
         return cli_status()
+    if "--siteblock-status" in args:
+        return cli_siteblock_status()
     if "--selftest" in args:
         ok, lines = selftest_readonly()
         for line in lines:

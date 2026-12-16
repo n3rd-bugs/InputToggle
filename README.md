@@ -3,6 +3,10 @@
 Switch selected input devices (a mouse, a keyboard) **off and on** with a
 global hotkey or from the tray, on Windows 10 and 11.
 
+It can also **block websites** on the PC, for example AI chatbots while
+children do their homework: always or on a weekly schedule, for every
+Windows account, behind a 4-digit PIN (see [Site blocking](#site-blocking)).
+
 ## Why
 
 Some mice report tiny phantom movements while nobody touches them: a worn
@@ -26,7 +30,7 @@ device back, so you cannot lock yourself out for good.
 2. Optional: check it against `SHA256SUMS.txt` from the same release:
 
    ```powershell
-   Get-FileHash .\InputToggle-Setup-1.2.2.exe -Algorithm SHA256
+   Get-FileHash .\InputToggle-Setup-1.3.0.exe -Algorithm SHA256
    ```
 
 3. Run it from the Windows account that will use InputToggle. That account
@@ -41,7 +45,11 @@ Setup:
 
 - installs to `C:\Program Files\InputToggle` (the folder is fixed),
 - registers the scheduled task `\InputToggle\Apply` **for the account that
-  runs Setup**; the task runs the small helper that actually switches devices,
+  runs Setup**; the task runs the small helper that actually switches devices
+  (and changes site-blocking settings),
+- registers the scheduled task `\InputToggle\SiteBlock`, which runs the same
+  helper as SYSTEM at startup and every 5 minutes to apply site blocking (it
+  changes nothing until you set site blocking up),
 - adds a logon entry so InputToggle starts when that account signs in, and a
   Start-menu shortcut; optionally a desktop shortcut that switches the
   selected devices,
@@ -74,6 +82,9 @@ turn on **InputToggle**, or drag the icon from the ^ flyout onto the taskbar.
   Desktop). The first, grayed line repeats the state for touch clients:
   - *Disable / Enable selected devices*: does exactly what the label says
   - *Re-enable everything InputToggle disabled*
+  - a grayed site-blocking line (*Site blocking: off*, *Sites blocked until
+    19:00*, ...), *Allow blocked sites for a while...* or *Block the sites
+    again now*, and *Site blocking...* (see [Site blocking](#site-blocking))
   - *Settings...*
   - *Open log folder*
   - *Exit*: with *Re-enable on exit* on (the default), devices InputToggle
@@ -129,6 +140,57 @@ devices back and forth.
 - **Options**: notifications, sound, re-enable on exit (also tried at
   sign-out) and at start, auto mode, start with Windows.
 
+## Site blocking
+
+InputToggle can block websites on the PC, for example to keep children away
+from AI chatbots while they do their homework. Open it from the tray menu:
+**Site blocking...**
+
+- **Sites**: tick *AI chatbots* (ChatGPT, Gemini, Claude, Grok, DeepSeek,
+  Perplexity, Meta AI, Character.AI and others; *Show* lists them all) and add
+  your own sites, one per line (`example.com`; a pasted address such as
+  `https://www.example.com/page` works too). For a site like `example.com`,
+  `www.example.com` is blocked as well; any other subdomain needs its own
+  line.
+- **When**: *Always*, or *At these times, every week* with one time window per
+  day, for example Monday-Friday 15:00-19:00 (*Copy Monday to
+  Tuesday-Friday* helps). A window such as 22:00-07:00 runs past midnight.
+  *Off* blocks nothing.
+- **PIN**: the first *Save* asks you to choose a 4-digit PIN. After that,
+  saving needs it, and so does *Allow blocked sites for a while...* in the
+  tray menu (15 minutes to 4 hours). *Block the sites again now* ends such an
+  allowance early and needs no PIN. *Change PIN...* is in the window. After 5
+  wrong PINs in a row, only one try per 15 minutes is accepted.
+
+Blocking applies to **every Windows account** on the PC, whether or not
+InputToggle is running. InputToggle writes the sites into the Windows hosts
+file (`C:\Windows\System32\drivers\etc\hosts`) as `0.0.0.0` and `::` entries
+between two marker lines, and never touches the rest of that file. The task
+`\InputToggle\SiteBlock` (SYSTEM, at startup and every 5 minutes) applies the
+schedule, so blocking starts and ends within 5 minutes of the times you set;
+a change you save applies at once.
+
+What it does not do:
+
+- **It does not stop an administrator.** Someone who can approve a UAC prompt
+  can edit the hosts file, stop the task or uninstall InputToggle. Give
+  children their own standard (non-administrator) Windows account.
+- A VPN, a proxy, a browser set to use its own DNS-over-HTTPS server, or
+  another device such as a phone gets around it.
+- **Microsoft Copilot is not blocked.** Windows Defender treats hosts-file
+  entries for Microsoft's own sites as tampering and can reset the whole
+  hosts file, so InputToggle refuses Microsoft sites (`microsoft.com`,
+  `bing.com`, `live.com` and similar).
+- AI features inside other sites (a search engine, a social network, an
+  office suite) stay available.
+- A page that is already open can keep working until it is reloaded, and a
+  browser may take a minute to notice a change.
+
+Forgot the PIN (or InputToggle says the saved PIN is damaged)? In an
+administrator PowerShell, delete
+`C:\Program Files\InputToggle\siteblock\private`; the next *Save* asks for a
+new PIN. Uninstalling InputToggle also removes the PIN and the settings.
+
 ## If a device stays off
 
 Ways back, most convenient first:
@@ -161,12 +223,13 @@ use 1 (after signing in remotely), 3, 4 or 5.
 - `--settings`: open Settings
 - `--quit`: ask the running instance to exit cleanly (devices back on)
 - `--status`: list the Mouse/Keyboard devices and their state (read-only)
+- `--siteblock-status`: show the site-blocking settings and state (read-only)
 - `--selftest`: read-only self checks
 - `--version`: print the version
 
 The release exe is a windowed program without a console, so add
-`--out <file>` to `--status`, `--selftest` or `--version` to get their
-output in a file, e.g.
+`--out <file>` to `--status`, `--siteblock-status`, `--selftest` or
+`--version` to get their output in a file, e.g.
 `& "C:\Program Files\InputToggle\app\InputToggle.exe" --selftest --out "$env:TEMP\it.txt"`.
 `--out` never starts the tray application.
 
@@ -183,8 +246,14 @@ remove programs*). The uninstaller:
    helper task still exists),
 2. re-enables any Mouse/Keyboard device that InputToggle's record
    (`state.json`) still lists as switched off,
-3. removes the task, the program files, the helper's logs, the logon entry
-   and the shortcuts.
+3. removes the site-blocking task, InputToggle's lines in the hosts file
+   (nothing else in it), and the site-blocking settings and PIN,
+4. removes the `Apply` task, the program files, the helper's logs, the logon
+   entry and the shortcuts.
+
+If a step fails, the uninstaller says so. If the hosts file still has
+InputToggle's lines then, open it as administrator and delete everything from
+`# >>> InputToggle site blocking` to `# <<< InputToggle site blocking <<<`.
 
 Your settings and log in `%LOCALAPPDATA%\InputToggle` are **kept**; delete
 that folder if you do not need them.
@@ -194,7 +263,8 @@ that folder if you do not need them.
 | Part | Runs as | Does |
 |------|---------|------|
 | `InputToggle.exe` (tray app) | you, **not elevated** | tray icon, hotkey, Settings; *reads* device state; writes a request file; asks the task to run |
-| `InputToggleHelper.exe` | **elevated**, only through the task `\InputToggle\Apply` | validates the request and enables/disables the named devices |
+| `InputToggleHelper.exe` | **elevated**, only through the task `\InputToggle\Apply` | validates the request and enables/disables the named devices, or checks the PIN and saves site-blocking settings |
+| `InputToggleHelper.exe --siteblock-enforce` | SYSTEM, through the task `\InputToggle\SiteBlock` (startup, every 5 minutes) | applies the saved site-blocking settings to the hosts file |
 
 Changing a device's state needs administrator rights; reading it does not. So
 only a tiny compiled helper (C#, .NET Framework 4.x, a few hundred lines) runs
@@ -212,6 +282,12 @@ instance ids), records in `state.json` what it is about to switch off, runs
 the task, polls the real device state until it changed (or times out), and
 deletes the request. The helper disables with `CM_Disable_DevNode` without
 `CM_DISABLE_PERSIST`, which is why a restart restores every device.
+
+Site blocking uses the same request file and task: the request carries the
+PIN and the new settings, the helper checks the PIN, saves the settings in
+`C:\Program Files\InputToggle\siteblock`, rewrites its block in the hosts
+file, flushes the DNS cache and answers in `siteblock\result.txt`; the tray
+app deletes the request as soon as the answer is there.
 
 ## Security model
 
@@ -234,6 +310,13 @@ What protects you:
   install folder; otherwise it does not register the task.
 - **No hidden test doors.** The helper's test-only switches work only when it
   is *not* elevated and an explicit test environment variable is set.
+- **Site blocking.** Only the helper writes the site-blocking settings, in a
+  folder only administrators can change. It checks the PIN itself; the PIN is
+  stored only as a salted PBKDF2 hash in `siteblock\private`, which only
+  Administrators and SYSTEM can open, so it cannot be guessed offline, and
+  after 5 wrong PINs in a row only one try per 15 minutes is accepted. In the
+  hosts file it writes only well-formed host names between its own marker
+  lines, never Microsoft sites, and nothing else.
 
 Residual risks you accept by installing it:
 
@@ -244,6 +327,14 @@ Residual risks you accept by installing it:
   it). It could also replace the request between InputToggle writing it and
   the helper reading it. It cannot use the helper for anything else, and a
   program running as you can already do far more than this.
+- **Site blocking is not a lock against an administrator**, nor against a
+  VPN, a proxy or a browser's own DNS server (see
+  [Site blocking](#site-blocking)). A 4-digit PIN can be guessed in the end:
+  at one try per 15 minutes that takes weeks, and `helper.log` records every
+  wrong PIN. Any program running as the installing account can end an
+  "allow for a while" early (that needs no PIN), and can set the first PIN
+  if none is set yet, so set it right after installing. The request file
+  holds the PIN for the second or two until the helper has read it.
 - **Unsigned binaries.** Releases are not code-signed. Check the published
   `SHA256SUMS.txt`, or build the release yourself from source.
 - **Administrator account required.** Setup and the task need an
@@ -261,8 +352,12 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 | `C:\Program Files\InputToggle\app\` | the tray app (`InputToggle.exe` and its runtime) |
 | `C:\Program Files\InputToggle\InputToggleHelper.exe` | the elevated helper |
 | `C:\Program Files\InputToggle\logs\` | `helper.log`, `setup.log` |
+| `C:\Program Files\InputToggle\lists\` | the built-in site lists (`ai-chatbots.txt`) |
+| `C:\Program Files\InputToggle\siteblock\` | site-blocking `config.txt`, `status.txt`, `result.txt` (readable by everyone, written only by the helper); `private\pin.txt` (PIN hash; Administrators and SYSTEM only) |
+| `C:\Windows\System32\drivers\etc\hosts` | the blocked sites, between InputToggle's marker lines |
 | `%LOCALAPPDATA%\InputToggle\` | `settings.json`, `state.json` (what InputToggle switched off), `request.txt` while a switch runs, `inputtoggle.log` (rotating 1 MB x3) |
 | Task Scheduler `\InputToggle\Apply` | runs the helper elevated, on demand |
+| Task Scheduler `\InputToggle\SiteBlock` | runs the helper as SYSTEM at startup and every 5 minutes (site blocking) |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\InputToggle` | the logon entry |
 
 ## Build from source
@@ -295,7 +390,9 @@ Tests:
   `--selftest` only
 - `tests\test_smoke.py`: needs a real desktop; skipped unless
   `INPUTTOGGLE_LOCAL_SMOKE=1` (the hotkey injection test also needs
-  `INPUTTOGGLE_ALLOW_F24=1`). It never enables or disables a device.
+  `INPUTTOGGLE_ALLOW_F24=1`). It never enables or disables a device, and its
+  site-blocking tests use a private hosts file under `_testtmp`, never the
+  real one.
 
 Running from source also works: `pythonw src\inputtoggle.pyw` (Python 3.11;
 Pillow is optional, for the tray icons). It uses the helper task that the

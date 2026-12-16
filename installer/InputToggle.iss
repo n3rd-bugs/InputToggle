@@ -9,13 +9,17 @@
 ;   install:   stop a running InputToggle (any version) the way its tray Exit
 ;              does, so it switches devices it disabled back on -> copy files
 ;              -> register the helper task \InputToggle\Apply for the installing
-;              account (register_task.ps1, run from the protected install
+;              account and the site-blocking task \InputToggle\SiteBlock
+;              (SYSTEM) (register_task.ps1, run from the protected install
 ;              folder) -> logon entry (HKCU Run) -> start InputToggle as the
-;              original, non-elevated user.
+;              original, non-elevated user. Site-blocking settings and the
+;              PIN (siteblock\) are kept on an upgrade.
 ;   uninstall: stop InputToggle (it re-enables devices while the task still
 ;              exists) -> unregister_task.ps1 (re-enables anything state.json
-;              still lists, removes the task) -> remove files, logs and the
-;              logon entry. Settings in %LOCALAPPDATA%\InputToggle are kept.
+;              still lists, removes the site-blocking task and InputToggle's
+;              hosts-file lines, removes the Apply task) -> remove files, logs,
+;              site-blocking settings and the logon entry. Settings in
+;              %LOCALAPPDATA%\InputToggle are kept.
 ;
 ; The installing account must be an administrator (UAC admin-approval mode):
 ; the task and the logon entry are created for the account that runs Setup.
@@ -101,14 +105,19 @@ Name: "desktoptoggle"; Description: "Create a desktop shortcut that switches the
 Type: files; Name: "{app}\helper.cs"
 ; the PyInstaller bundle's file list changes between versions: start clean
 Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\lists"
 
 [Dirs]
 ; the helper writes helper.log here, but only if the folder exists
 Name: "{app}\logs"
+; site-blocking settings, written only by the helper (it keeps the PIN hash
+; in a private\ subfolder that only Administrators and SYSTEM can open)
+Name: "{app}\siteblock"
 
 [Files]
 Source: "{#SourceRoot}\build\app\InputToggle\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceRoot}\build\helper\InputToggleHelper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceRoot}\lists\*.txt"; DestDir: "{app}\lists"; Flags: ignoreversion
 Source: "{#SourceRoot}\installer\register_task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceRoot}\installer\unregister_task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -129,6 +138,8 @@ Filename: "{app}\app\{#AppExeName}"; Description: "Start InputToggle"; Flags: po
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\lists"
+Type: filesandordirs; Name: "{app}\siteblock"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -246,7 +257,8 @@ begin
          helper task, which therefore must still be registered }
     if not StopRunningInstance(StopTimeoutMs) then
       Log('InputToggle did not exit; the clean-up below still re-enables devices.');
-    { 2. re-enable anything state.json still lists, then remove the task }
+    { 2. re-enable anything state.json still lists, remove the site-blocking
+         task and InputToggle's hosts-file lines, then remove the Apply task }
     ResultCode := -1;
     if RunInstalledScript('unregister_task.ps1',
         '-StatePath "' + ExpandConstant('{localappdata}\InputToggle\state.json') + '"',
@@ -254,5 +266,12 @@ begin
       Log(Format('unregister_task.ps1 exit code %d.', [ResultCode]))
     else
       Log('Could not run unregister_task.ps1.');
+    if ResultCode <> 0 then
+      SuppressibleMsgBox('InputToggle could not finish all of its clean-up.' + #13#10#13#10 +
+        'If you used site blocking, open C:\Windows\System32\drivers\etc\hosts ' +
+        'as administrator and delete the lines from "# >>> InputToggle site blocking" ' +
+        'to "# <<< InputToggle site blocking <<<".' + #13#10#13#10 +
+        'If a mouse or keyboard stays off, enable it again in Device Manager.',
+        mbInformation, MB_OK, IDOK);
   end;
 end;

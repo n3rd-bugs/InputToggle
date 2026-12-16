@@ -1,0 +1,66 @@
+# InputToggle site list: AI chatbots and AI assistants.
+#
+# One site per line. For a site like example.com, www.example.com is blocked
+# as well; any other subdomain needs its own line. Text after # is a comment.
+#
+# Not listed: Microsoft Copilot (copilot.microsoft.com, bing.com). Windows
+# Defender treats hosts-file entries for Microsoft's own sites as a hijack and
+# can reset the whole hosts file, so InputToggle never writes them there.
+
+# OpenAI ChatGPT
+chatgpt.com
+chat.openai.com
+openai.com
+auth.openai.com
+
+# Google Gemini
+gemini.google.com
+bard.google.com
+aistudio.google.com
+notebooklm.google.com
+
+# Anthropic Claude
+claude.ai
+claude.com
+
+# xAI Grok
+grok.com
+x.ai
+
+# Meta AI
+meta.ai
+
+# Perplexity
+perplexity.ai
+
+# DeepSeek
+deepseek.com
+chat.deepseek.com
+
+# Mistral Le Chat
+chat.mistral.ai
+
+# Other chatbots and AI assistants
+character.ai
+c.ai
+poe.com
+pi.ai
+you.com
+phind.com
+duck.ai
+lmarena.ai
+openrouter.ai
+t3.chat
+monica.im
+getmerlin.in
+manus.im
+genspark.ai
+janitorai.com
+replika.com
+my.replika.com
+chat.qwen.ai
+kimi.com
+kimi.moonshot.cn
+doubao.com
+chat.z.ai
+yiyan.baidu.com

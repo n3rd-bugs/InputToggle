@@ -11,7 +11,11 @@
          junctions or symbolic links, at most 1 MB, at most 64 well-formed
          instance ids, Mouse/Keyboard class only, and only devices that really
          show problem code 22 (disabled). Its content is never echoed,
-      2. unregisters \InputToggle\Apply (and the \InputToggle\ task folder if
+      2. unregisters \InputToggle\SiteBlock, then runs
+         InputToggleHelper.exe --siteblock-uninstall, which removes
+         InputToggle's lines from the hosts file (nothing else) and deletes
+         the site-blocking settings and PIN,
+      3. unregisters \InputToggle\Apply (and the \InputToggle\ task folder if
          it is then empty).
     The uninstaller itself removes the program files, the logs and the logon
     entry. The user's settings in %LOCALAPPDATA%\InputToggle are kept.
@@ -22,12 +26,18 @@
 [CmdletBinding()]
 param(
     [string]$StatePath = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'InputToggle\state.json'),
+    # Default: the folder of this script (see register_task.ps1 for why it is
+    # not "= $PSScriptRoot" here).
+    [string]$InstallDir = '',
     [string]$TaskPath  = '\InputToggle\',
-    [string]$TaskName  = 'Apply'
+    [string]$TaskName  = 'Apply',
+    [string]$SiteBlockTaskName = 'SiteBlock'
 )
 
 $ErrorActionPreference = 'Stop'
 $failed = $false
+if (-not $InstallDir) { $InstallDir = $PSScriptRoot }
+if (-not $InstallDir) { $InstallDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 
 function Say([string]$msg) {
     Write-Output ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' unregister: ' + $msg)
@@ -96,7 +106,39 @@ if (Test-Path -LiteralPath $StatePath) {
     Say 'no state.json (nothing to re-enable)'
 }
 
-# 2. unregister the task ------------------------------------------------------
+# 2. site blocking: stop the task, then clean the hosts file ------------------
+try {
+    $sb = Get-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
+    if ($sb) {
+        try { Stop-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue } catch { }
+        Unregister-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -Confirm:$false
+        Say "unregistered $TaskPath$SiteBlockTaskName"
+    } else {
+        Say 'site-blocking task not present'
+    }
+} catch {
+    Say ('could not unregister the site-blocking task: ' + $_.Exception.Message)
+    $failed = $true
+}
+$helper = Join-Path $InstallDir 'InputToggleHelper.exe'
+if (Test-Path -LiteralPath $helper) {
+    try {
+        $p = Start-Process -FilePath $helper -ArgumentList '--siteblock-uninstall' -Wait -PassThru -WindowStyle Hidden
+        if ($p.ExitCode -eq 0) {
+            Say 'removed the site-blocking entries from the hosts file'
+        } else {
+            Say "the helper could not clean the hosts file (exit code $($p.ExitCode)); see logs\helper.log"
+            $failed = $true
+        }
+    } catch {
+        Say ('could not run the helper: ' + $_.Exception.Message)
+        $failed = $true
+    }
+} else {
+    Say "helper not found: $helper (hosts file not checked)"
+}
+
+# 3. unregister the task ------------------------------------------------------
 try {
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
     if ($existing) {

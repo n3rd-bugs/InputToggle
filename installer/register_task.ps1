@@ -1,5 +1,5 @@
 <#
-    register_task.ps1  --  registers InputToggle's on-demand helper task.
+    register_task.ps1  --  registers InputToggle's two helper tasks.
 
     Run by the InputToggle installer, elevated, from the install folder
     (C:\Program Files\InputToggle), never from a temporary folder. It:
@@ -12,7 +12,12 @@
          (the account that runs Setup): Interactive logon, RunLevel Highest,
          no triggers (it runs only when InputToggle asks), allowed to start
          and keep running on battery power, 5-minute limit, and queued runs,
-      4. verifies the result.
+      4. verifies it,
+      5. registers \InputToggle\SiteBlock: InputToggleHelper.exe
+         --siteblock-enforce as SYSTEM, at startup and every 5 minutes, so
+         the site-blocking schedule holds for every account whether or not
+         InputToggle runs (with nothing set up it changes nothing), verifies
+         it and runs it once.
     It writes a short log to <install folder>\logs\setup.log.
 
     Exit codes: 0 ok, 1 error, 2 the install folder is not protected,
@@ -26,7 +31,8 @@ param(
     # with -File, which is how the installer runs it.
     [string]$InstallDir = '',
     [string]$TaskPath   = '\InputToggle\',
-    [string]$TaskName   = 'Apply'
+    [string]$TaskName   = 'Apply',
+    [string]$SiteBlockTaskName = 'SiteBlock'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -138,6 +144,42 @@ try {
     $triggers = @($t.Triggers | Where-Object { $null -ne $_ })
     if ($triggers.Count -ne 0) { Stop-With 1 'the task unexpectedly has triggers' }
     Write-Log "registered $TaskPath$TaskName for $userName -> $helper"
+
+    # 5. the site-blocking task: register, verify, run once --------------------
+    # SYSTEM, so the schedule is applied for every account, also when nobody
+    # is signed in. The helper only applies the saved settings with this
+    # argument; with none saved it changes nothing.
+    $sbArgs = '--siteblock-enforce'
+    $sbAction = New-ScheduledTaskAction -Execute $helper -Argument $sbArgs
+    $sbPrincipal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    $sbStartup = New-ScheduledTaskTrigger -AtStartup
+    # No -RepetitionDuration: the repetition never ends.
+    $sbRepeat = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $sbSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew
+    $existing = Get-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
+    if ($existing) {
+        Write-Log "replacing the existing task $TaskPath$SiteBlockTaskName"
+        Unregister-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -Confirm:$false
+    }
+    Register-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -Action $sbAction `
+        -Principal $sbPrincipal -Trigger @($sbStartup, $sbRepeat) -Settings $sbSettings `
+        -Description 'InputToggle: apply the site-blocking settings (hosts file) at startup and every 5 minutes.' | Out-Null
+    $s = Get-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
+    if (-not $s) { Stop-With 1 'the site-blocking task could not be found after registering it' }
+    $sbExec = @($s.Actions)[0]
+    if ($sbExec.Execute -ne $helper -or $sbExec.Arguments -ne $sbArgs) {
+        Stop-With 1 "the site-blocking task runs '$($sbExec.Execute) $($sbExec.Arguments)'"
+    }
+    if ("$($s.Principal.UserId)" -notin @('SYSTEM', 'S-1-5-18', 'NT AUTHORITY\SYSTEM')) {
+        Stop-With 1 "the site-blocking task runs as '$($s.Principal.UserId)' instead of SYSTEM"
+    }
+    Write-Log "registered $TaskPath$SiteBlockTaskName (SYSTEM, at startup and every 5 minutes)"
+    try {
+        Start-ScheduledTask -TaskName $SiteBlockTaskName -TaskPath $TaskPath
+    } catch {
+        Write-Log "note: could not start $TaskPath$SiteBlockTaskName now; it runs within 5 minutes"
+    }
     exit 0
 } catch {
     Stop-With 1 ("unexpected error: " + $_.Exception.Message)

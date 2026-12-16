@@ -1201,6 +1201,289 @@ class ElevationTests(unittest.TestCase):
         self.assertIn(it.token_elevation_type(), (1, 2, 3))
 
 
+class SiteNameTests(unittest.TestCase):
+    def test_pasted_addresses_become_site_names(self):
+        for typed, want in (("example.com", "example.com"),
+                            ("  Example.COM ", "example.com"),
+                            ("https://www.example.com/path?q=1", "example.com"),
+                            ("http://chat.example.com:8080/x", "chat.example.com"),
+                            ("www.example.com", "example.com"),
+                            ("www.example.co.uk", "www.example.co.uk"),
+                            ("*.example.org", "example.org"),
+                            ("user@example.net", "example.net"),
+                            ("example.com.", "example.com"),
+                            ("bücher.example", "xn--bcher-kva.example")):
+            self.assertEqual(it.normalize_site(typed), (want, ""), typed)
+
+    def test_non_sites_are_refused(self):
+        for typed in ("", "localhost", "192.168.1.1", "1.2.3.4", "-bad.com", "bad-.com",
+                      "a..com", "exa mple.com", "example", "x" * 64 + ".com",
+                      "under_score.com", "::1"):
+            d, why = it.normalize_site(typed)
+            self.assertIsNone(d, typed)
+            self.assertTrue(why, typed)
+
+    def test_microsoft_sites_are_refused(self):
+        for typed in ("copilot.microsoft.com", "bing.com", "www.bing.com",
+                      "windowsupdate.com", "login.microsoftonline.com"):
+            d, why = it.normalize_site(typed)
+            self.assertIsNone(d, typed)
+            self.assertIn("Microsoft", why)
+        # a look-alike that only contains the name is fine
+        self.assertEqual(it.normalize_site("notmicrosoft.com"), ("notmicrosoft.com", ""))
+
+    def test_sites_box(self):
+        sites, problems = it.parse_sites_text(
+            "example.com\nhttps://www.example.com/\n\nchat.example.org, foo bar.com;bing.com")
+        self.assertEqual(sites, ["example.com", "chat.example.org", "bar.com"])
+        self.assertEqual(len(problems), 2)            # "foo" and bing.com
+        many = "\n".join("site%d.example" % i for i in range(it.SITEBLOCK_MAX_SITES + 1))
+        sites, problems = it.parse_sites_text(many)
+        self.assertTrue(any("at most" in p for p in problems))
+
+    def test_installed_list_is_clean(self):
+        path = os.path.join(ROOT, "lists", "ai-chatbots.txt")
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = [ln.split("#", 1)[0].strip() for ln in fh.read().splitlines()]
+        entries = [ln for ln in raw if ln]
+        self.assertGreater(len(entries), 20)
+        self.assertEqual(len(entries), len(set(entries)), "duplicate entries")
+        for d in entries:
+            self.assertEqual(d, d.lower())
+            self.assertTrue(it.valid_domain(d), d)
+            self.assertFalse(it.is_protected_domain(d), d)
+        for must in ("chatgpt.com", "gemini.google.com", "claude.ai", "perplexity.ai",
+                     "grok.com", "deepseek.com", "meta.ai"):
+            self.assertIn(must, entries)
+        for never in ("api.openai.com", "api.anthropic.com", "google.com", "x.com"):
+            self.assertNotIn(never, entries)
+        os.environ["INPUTTOGGLE_LISTS_DIR"] = os.path.join(ROOT, "lists")
+        try:
+            self.assertEqual(it.load_site_list("ai-chatbots"), entries)
+            self.assertEqual(it.load_site_list("no-such-list"), [])
+        finally:
+            del os.environ["INPUTTOGGLE_LISTS_DIR"]
+
+
+class ScheduleTextTests(unittest.TestCase):
+    def test_windows(self):
+        self.assertEqual(it.window_value("15:00", "19:00"), ("15:00-19:00", ""))
+        self.assertEqual(it.window_value("22:00", "07:00"), ("22:00-07:00", ""))
+        self.assertEqual(it.window_value("00:00", "24:00"), ("00:00-24:00", ""))
+        for a, b in (("15:00", "15:00"), ("24:00", "07:00"), ("7:00", "08:00"),
+                     ("15:60", "16:00"), ("24:15", "01:00"), ("", "")):
+            w, why = it.window_value(a, b)
+            self.assertIsNone(w, (a, b))
+            self.assertTrue(why)
+        self.assertEqual(it.split_window("15:00-19:00"), ("15:00", "19:00"))
+        self.assertIsNone(it.split_window("15:00-15:00"))
+        self.assertIsNone(it.split_window("garbage"))
+        self.assertEqual(it.TIME_CHOICES[0], "00:00")
+        self.assertEqual(it.TIME_CHOICES[-1], "24:00")
+        self.assertEqual(len(it.TIME_CHOICES), 97)
+
+    def test_new_pin_rules(self):
+        self.assertEqual(it.new_pin_problem("1234", "1234"), "")
+        self.assertIn("4 digits", it.new_pin_problem("123", "123"))
+        self.assertIn("4 digits", it.new_pin_problem("12a4", "12a4"))
+        self.assertIn("not the same", it.new_pin_problem("1234", "1235"))
+        self.assertFalse(it.valid_pin("١٢٣٤"))   # Arabic-Indic digits
+
+
+class SiteBlockFileTests(unittest.TestCase):
+    CONFIG = ("# written by the helper\nv=1\nmode=schedule\nmon=15:00-19:00\ntue=\n"
+              "wed=bad\nlist=ai-chatbots\nlist=unknown\nsite=example.com\nsite=bad site\n"
+              "allow_until=123\n")
+
+    def test_config_parse_and_request_fields(self):
+        cfg = it.siteblock_config_from_text(self.CONFIG)
+        self.assertEqual(cfg["mode"], "schedule")
+        self.assertEqual(cfg["days"]["mon"], "15:00-19:00")
+        self.assertEqual(cfg["days"]["wed"], "")
+        self.assertEqual(cfg["lists"], ["ai-chatbots"])
+        self.assertEqual(cfg["sites"], ["example.com"])
+        self.assertEqual(cfg["allow_until"], 123)
+        fields = it.config_request_fields(cfg)
+        self.assertEqual(fields[0], ("mode", "schedule"))
+        self.assertIn(("mon", "15:00-19:00"), fields)
+        self.assertIn(("sun", ""), fields)
+        self.assertIn(("list", "ai-chatbots"), fields)
+        self.assertIn(("site", "example.com"), fields)
+        self.assertNotIn("allow_until", [k for k, _v in fields])
+        self.assertEqual(it.siteblock_config_from_text("")["mode"], "off")
+        self.assertEqual(it.siteblock_config_from_text("mode=nuke")["mode"], "off")
+
+    def test_request_format(self):
+        text = it.format_siteblock_request("siteblock-allow", [("pin", "1234"), ("minutes", "60")],
+                                           "0123456789abcdef", issued=1000)
+        self.assertEqual(text, "action=siteblock-allow\nissued=1000\nid=0123456789abcdef\n"
+                               "pin=1234\nminutes=60\n")
+        with self.assertRaises(ValueError):
+            it.format_siteblock_request("siteblock-config", [("site", "a.com\naction=enable")],
+                                        "0123456789abcdef")
+        with self.assertRaises(ValueError):
+            it.format_siteblock_request("disable", [], "0123456789abcdef")
+        with self.assertRaises(ValueError):
+            it.format_siteblock_request("siteblock-resume", [], "NOT-HEX")
+        big = [("site", "s%03d.%s.example" % (i, "x" * 150)) for i in range(100)]
+        with self.assertRaises(ValueError):
+            it.format_siteblock_request("siteblock-config", big, "0123456789abcdef")
+
+    def test_status_lines(self):
+        now = time.mktime((2026, 12, 16, 16, 0, 0, 0, 0, -1))      # a Wednesday, local
+        at = lambda h, m, day=16: time.mktime((2026, 12, day, h, m, 0, 0, 0, -1))  # noqa
+        self.assertEqual(it.siteblock_status_line(None), "Site blocking: not set up")
+        st = it.siteblock_status_from_text("mode=off\nblocking=0\nreason=off\nhosts=ok\n")
+        self.assertEqual(it.siteblock_status_line(st, now), "Site blocking: off")
+        self.assertEqual(it.siteblock_menu_items(st, now), (False, False))
+        st = it.siteblock_status_from_text(
+            "mode=schedule\nblocking=1\nreason=schedule\nuntil=%d\nhosts=ok\npin=set\n"
+            % at(19, 0))
+        self.assertEqual(it.siteblock_status_line(st, now), "Sites blocked until 19:00")
+        self.assertTrue(st["pin_set"])
+        self.assertEqual(it.siteblock_menu_items(st, now), (True, False))
+        st = it.siteblock_status_from_text(
+            "mode=always\nblocking=0\nreason=allowed\nuntil=%d\nallow_until=%d\nhosts=ok\n"
+            % (at(17, 0), at(17, 0)))
+        self.assertEqual(it.siteblock_status_line(st, now), "Sites allowed until 17:00")
+        self.assertEqual(it.siteblock_menu_items(st, now), (False, True))
+        st = it.siteblock_status_from_text(
+            "mode=schedule\nblocking=0\nreason=outside-schedule\nuntil=%d\nhosts=ok\n"
+            % at(15, 0, 17))
+        self.assertEqual(it.siteblock_status_line(st, now),
+                         "Sites not blocked now (blocking starts tomorrow 15:00)")
+        st = it.siteblock_status_from_text(
+            "mode=schedule\nblocking=0\nreason=outside-schedule\nuntil=%d\nhosts=ok\n"
+            % at(15, 0, 21))
+        self.assertEqual(it.siteblock_status_line(st, now),
+                         "Sites not blocked now (blocking starts Mon 15:00)")
+        st = it.siteblock_status_from_text("mode=always\nblocking=0\nreason=no-sites\nhosts=ok\n")
+        self.assertEqual(it.siteblock_status_line(st, now), "Site blocking: no sites chosen")
+        st = it.siteblock_status_from_text(
+            "mode=always\nblocking=1\nreason=always\nhosts=hosts-access-denied\n")
+        self.assertEqual(it.siteblock_status_line(st, now),
+                         "Site blocking: could not change the hosts file")
+
+    def test_result_messages_never_show_the_pin(self):
+        now = time.mktime((2026, 12, 16, 16, 0, 0, 0, 0, -1))
+        self.assertEqual(it.siteblock_result_message({"ok": True}), "")
+        m = it.siteblock_result_message({"result": "wrong-pin", "tries_left": 3}, now)
+        self.assertEqual(m, "Wrong PIN. 3 more tries before a 15-minute wait.")
+        m = it.siteblock_result_message({"result": "wrong-pin", "tries_left": 0,
+                                         "locked_until": now + 900}, now)
+        self.assertEqual(m, "Wrong PIN. Too many wrong PINs: try again after 16:15.")
+        m = it.siteblock_result_message({"result": "locked", "locked_until": now + 600}, now)
+        self.assertEqual(m, "Too many wrong PINs. Try again after 16:10.")
+        self.assertIn("helper not installed", it.siteblock_result_message(
+            {"reason": "task_missing"}).lower())
+        self.assertIn("did not answer", it.siteblock_result_message({"reason": "timeout"}))
+        self.assertIn("Change PIN", it.siteblock_result_message(
+            {"result": "invalid", "detail": "pin-already-set"}))
+        self.assertIn("hosts file", it.siteblock_result_message({"result": "hosts-error"}))
+        m = it.siteblock_result_message({"result": "pin-damaged"})
+        self.assertIn("damaged", m)
+        self.assertIn("private", m)
+
+
+class SiteBlockRequestTests(unittest.TestCase):
+    def setUp(self):
+        os.makedirs(DATADIR, exist_ok=True)
+        if os.path.exists(it.request_path()):
+            os.remove(it.request_path())
+
+    def test_answer_is_matched_by_id_and_the_request_removed(self):
+        seen = {}
+
+        def run(timeout):
+            with open(it.request_path(), "r", encoding="utf-8") as fh:
+                seen["text"] = fh.read()
+            return 0, ""
+
+        answers = [{"id": "old"}, {"id": "old"}]
+
+        def read():
+            if answers:
+                return answers.pop(0)
+            rid = re.search(r"(?m)^id=([0-9a-f]+)$", seen["text"]).group(1)
+            return {"id": rid, "result": "wrong-pin", "detail": "", "locked_until": 0,
+                    "tries_left": 2}
+
+        res = it.perform_siteblock_request("siteblock-allow",
+                                           [("pin", "1234"), ("minutes", "30")],
+                                           _run=run, _read=read, _sleep=lambda s: None)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["result"], "wrong-pin")
+        self.assertEqual(res["tries_left"], 2)
+        self.assertIn("pin=1234", seen["text"])
+        self.assertFalse(os.path.exists(it.request_path()), "request.txt (with the PIN) left behind")
+        with open(it.log_path(), "r", encoding="utf-8") as fh:
+            self.assertNotIn("1234", fh.read().split("site blocking siteblock-allow")[-1])
+
+    def test_ok_answer(self):
+        def run(timeout):
+            return 0, ""
+
+        def read():
+            with open(it.request_path(), "r", encoding="utf-8") as fh:
+                rid = re.search(r"(?m)^id=([0-9a-f]+)$", fh.read()).group(1)
+            return {"id": rid, "result": "ok", "detail": "saved"}
+
+        res = it.perform_siteblock_request("siteblock-resume", [], _run=run, _read=read,
+                                           _sleep=lambda s: None)
+        self.assertTrue(res["ok"])
+        self.assertFalse(os.path.exists(it.request_path()))
+
+    def test_request_that_cannot_be_deleted_is_emptied(self):
+        orig = it._remove_request
+        it._remove_request = lambda: False             # e.g. a scanner holds the file
+        try:
+            res = it.perform_siteblock_request("siteblock-allow",
+                                               [("pin", "8642"), ("minutes", "30")],
+                                               timeout=0.05, _run=lambda t: (0, ""),
+                                               _read=lambda: {}, _sleep=lambda s: None)
+        finally:
+            it._remove_request = orig
+        self.assertEqual(res["reason"], "timeout")
+        with open(it.request_path(), "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "")              # the PIN is gone
+
+    def test_no_answer_times_out(self):
+        res = it.perform_siteblock_request("siteblock-resume", [], timeout=0.05,
+                                           _run=lambda t: (0, ""), _read=lambda: {"id": "x"},
+                                           _sleep=lambda s: time.sleep(0.01))
+        self.assertEqual(res["reason"], "timeout")
+        self.assertFalse(os.path.exists(it.request_path()))
+
+    def test_task_failure(self):
+        orig = it.task_exists
+        it.task_exists = lambda name, timeout=15: False
+        try:
+            res = it.perform_siteblock_request("siteblock-resume", [], _run=lambda t: (1, "x"),
+                                               _sleep=lambda s: None)
+        finally:
+            it.task_exists = orig
+        self.assertTrue(res["task_missing"])
+        self.assertEqual(res["reason"], "task_missing")
+        self.assertFalse(os.path.exists(it.request_path()))
+
+    def test_controller_serializes_with_device_operations(self):
+        c = bare_controller()
+        order = []
+        orig = it.perform_siteblock_request
+        it.perform_siteblock_request = lambda a, f: order.append(a) or {"ok": True, "rc": 0}
+        try:
+            with c._op_lock:
+                t = threading.Thread(target=lambda: c.siteblock_request("siteblock-resume", []))
+                t.start()
+                time.sleep(0.1)
+                self.assertEqual(order, [])              # waits for the device operation
+            t.join(5)
+        finally:
+            it.perform_siteblock_request = orig
+        self.assertEqual(order, ["siteblock-resume"])
+        self.assertTrue(c.helper_ok)
+
+
 class RepositoryContractTests(unittest.TestCase):
     """Values other files of the repository rely on."""
 
@@ -1265,6 +1548,47 @@ class RepositoryContractTests(unittest.TestCase):
         iss = self.read("installer", "InputToggle.iss")
         self.assertIn("DefaultDirName={autopf}\\{#AppName}", iss)
         self.assertIn('#define AppName "InputToggle"', iss)
+
+    def test_site_blocking_agrees_with_the_helper_and_installer(self):
+        helper = self.read("helper", "InputToggleHelper.cs")
+        m = re.search(r"PROTECTED = \{(.*?)\};", helper, re.S)
+        self.assertIsNotNone(m)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', m.group(1))), it.SITEBLOCK_PROTECTED)
+        m = re.search(r"ACTIONS =\s*\{(.*?)\};", helper, re.S)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', m.group(1))), it.SITEBLOCK_ACTIONS)
+        m = re.search(r"DAYS = \{(.*?)\};", helper, re.S)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', m.group(1))), it.SITEBLOCK_DAYS)
+        m = re.search(r"LISTS = \{(.*?)\};", helper, re.S)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', m.group(1))),
+                         tuple(n for n, _l in it.SITEBLOCK_LISTS))
+        for name, _label in it.SITEBLOCK_LISTS:
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, "lists", name + ".txt")), name)
+        self.assertIn('Path.Combine(app, "siteblock")', helper)
+        self.assertIn('Path.Combine(app, "lists")', helper)
+        self.assertIn("private const int MAX_SITES = %d;" % it.SITEBLOCK_MAX_SITES, helper)
+        self.assertIn("MAX_ALLOW_MINUTES = 24 * 60;", helper)
+        self.assertLessEqual(max(m for m, _t in it.ALLOW_CHOICES), 24 * 60)
+        self.assertIn("private const int MAX_REQUEST_BYTES = %d;" % it.MAX_REQUEST_BYTES, helper)
+        self.assertEqual(it.SITEBLOCK_TASK_NAME, "\\InputToggle\\SiteBlock")
+        old_dir = os.environ.pop("INPUTTOGGLE_SITEBLOCK_DIR", None)
+        try:
+            self.assertTrue(it.siteblock_dir().endswith(os.path.join("InputToggle", "siteblock")))
+        finally:
+            if old_dir is not None:
+                os.environ["INPUTTOGGLE_SITEBLOCK_DIR"] = old_dir
+        reg = self.read("installer", "register_task.ps1")
+        unreg = self.read("installer", "unregister_task.ps1")
+        for text in (reg, unreg):
+            self.assertIn("[string]$SiteBlockTaskName = 'SiteBlock'", text)
+        self.assertIn("$sbArgs = '--siteblock-enforce'", reg)
+        self.assertIn("'S-1-5-18'", reg)
+        self.assertIn("'--siteblock-uninstall'", unreg)
+        self.assertIn('a == "--siteblock-enforce"', helper)
+        self.assertIn('a == "--siteblock-uninstall"', helper)
+        iss = self.read("installer", "InputToggle.iss")
+        self.assertIn('Source: "{#SourceRoot}\\lists\\*.txt"; DestDir: "{app}\\lists"', iss)
+        self.assertIn('Name: "{app}\\siteblock"', iss)
+        self.assertIn('Type: filesandordirs; Name: "{app}\\siteblock"', iss)
 
     def test_changelog_has_this_version(self):
         self.assertRegex(it.VERSION, r"^\d+\.\d+\.\d+$")
