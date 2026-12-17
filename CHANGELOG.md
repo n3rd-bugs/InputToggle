@@ -3,6 +3,22 @@
 All notable changes to InputToggle are listed here. Versions follow
 [semantic versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-17
+
+### Fixed
+
+- Site blocking: removing every site from the list (and unticking the AI
+  chatbot list) can now be saved. Nothing is blocked then, and the chosen
+  times are kept for when sites are added again. Before, *Save* refused with
+  "Tick a list or add a site to block."
+- The tray menu no longer offers *Allow blocked sites for a while...* when no
+  sites are chosen.
+
+### Changed
+
+- While no site-blocking PIN is set, the Site blocking window says so and
+  that the first *Save* asks for one.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

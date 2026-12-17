@@ -1359,10 +1359,35 @@ class SiteBlockFileTests(unittest.TestCase):
                          "Sites not blocked now (blocking starts Mon 15:00)")
         st = it.siteblock_status_from_text("mode=always\nblocking=0\nreason=no-sites\nhosts=ok\n")
         self.assertEqual(it.siteblock_status_line(st, now), "Site blocking: no sites chosen")
+        self.assertEqual(it.siteblock_menu_items(st, now), (False, False))
         st = it.siteblock_status_from_text(
             "mode=always\nblocking=1\nreason=always\nhosts=hosts-access-denied\n")
         self.assertEqual(it.siteblock_status_line(st, now),
                          "Site blocking: could not change the hosts file")
+
+    def test_window_status_mentions_a_missing_pin(self):
+        st = it.siteblock_status_from_text("mode=off\nblocking=0\nreason=off\nhosts=ok\npin=unset\n")
+        self.assertEqual(it.siteblock_window_status(st),
+                         "Site blocking: off - no PIN yet: the first Save asks you to choose one")
+        st = it.siteblock_status_from_text("mode=off\nblocking=0\nreason=off\nhosts=ok\npin=set\n")
+        self.assertEqual(it.siteblock_window_status(st), "Site blocking: off")
+
+    def test_window_settings_check(self):
+        days = {d: "" for d in it.SITEBLOCK_DAYS}
+        # removing every site saves (it blocks nothing) and keeps the mode
+        cfg, why = it.check_siteblock_settings("always", days, [], [], [])
+        self.assertEqual((cfg["mode"], cfg["sites"], cfg["lists"], why), ("always", [], [], ""))
+        cfg, why = it.check_siteblock_settings("off", days, [], [], [])
+        self.assertEqual(why, "")
+        cfg, why = it.check_siteblock_settings("schedule", days, [], ["9gag.com"], [])
+        self.assertIsNone(cfg)
+        self.assertIn("Tick at least one day", why)
+        days["mon"] = "15:00-19:00"
+        cfg, why = it.check_siteblock_settings("schedule", days, ["ai-chatbots"], [], [])
+        self.assertEqual((cfg["days"]["mon"], cfg["lists"]), ("15:00-19:00", ["ai-chatbots"]))
+        cfg, why = it.check_siteblock_settings("always", days, [], [], ["bad: x y"])
+        self.assertIsNone(cfg)
+        self.assertIn("Check the sites", why)
 
     def test_result_messages_never_show_the_pin(self):
         now = time.mktime((2026, 12, 16, 16, 0, 0, 0, 0, -1))

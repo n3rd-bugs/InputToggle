@@ -396,6 +396,16 @@ class SiteBlockHelperTests(unittest.TestCase):
         self.assertEqual(res.get("result"), "ok", out)
         self.assertEqual(self.hosts(), self.ORIGINAL)
 
+    def test_empty_site_list_blocks_nothing(self):
+        self.set_pin()
+        self.config("always", sites=["example.com"])
+        self.assertNotEqual(self.hosts(), self.ORIGINAL)
+        rc, out, res = self.config("always")                  # every site removed
+        self.assertEqual((rc, res.get("result")), (0, "ok"), out)
+        self.assertEqual(self.hosts(), self.ORIGINAL)
+        st = self.kv("status.txt")
+        self.assertEqual((st["mode"], st["blocking"], st["reason"]), ("always", "0", "no-sites"))
+
     def test_file_without_final_newline_and_with_lf_lines(self):
         self.set_pin()
         original = b"127.0.0.1 localhost\n10.0.0.5 nas.local"

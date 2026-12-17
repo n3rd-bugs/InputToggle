@@ -99,7 +99,7 @@ MUTEX_NAME = "Local\\InputToggle"
 WND_CLASS = "InputToggleWndCls"
 WND_TITLE = "InputToggle"
 TASK_NAME = "\\InputToggle\\Apply"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 HELPER_LOG_HINT = r"C:\Program Files\InputToggle\logs\helper.log"
 CRD_PROCESS = "remoting_desktop.exe"
 # Auto mode waits (at most this long) for the startup re-enable to finish, so
@@ -943,6 +943,19 @@ def new_pin_problem(pin, again):
     return ""
 
 
+def check_siteblock_settings(mode, days, lists, sites, problems):
+    """(settings dict, '') for the Site blocking window's values, or (None, why).
+
+    An empty site list is allowed: it blocks nothing ("no sites chosen") and
+    keeps the chosen mode and schedule for when sites are added again.
+    """
+    if mode == "schedule" and not any(days.values()):
+        return None, "Tick at least one day for the schedule, or choose Always."
+    if problems:
+        return None, "Check the sites: " + "; ".join(problems[:3])
+    return {"mode": mode, "days": days, "lists": lists, "sites": sites}, ""
+
+
 def config_request_fields(cfg):
     """A settings dict -> the (key, value) lines of a siteblock-config request."""
     fields = [("mode", cfg.get("mode", "off"))]
@@ -1019,10 +1032,20 @@ def siteblock_status_line(st, now=None):
     return "Sites not blocked now"
 
 
+def siteblock_window_status(st, now=None):
+    """The status line at the top of the Site blocking window."""
+    line = siteblock_status_line(st, now)
+    if st is not None and not st.get("pin_set"):
+        line += " - no PIN yet: the first Save asks you to choose one"
+    return line
+
+
 def siteblock_menu_items(st, now=None):
     """(show 'Allow for a while...', show 'Block again now')."""
     now = time.time() if now is None else now
     if st is None or st.get("mode") not in ("always", "schedule"):
+        return False, False
+    if st.get("reason") == "no-sites":
         return False, False
     allowed = st.get("reason") == "allowed" and st.get("allow_until", 0) > now
     return (not allowed), allowed
@@ -3823,7 +3846,7 @@ class SiteBlockWindow(object):
         for name, _label in SITEBLOCK_LISTS:
             # a fresh setup starts with the AI-chatbot list ticked
             self.list_vars[name] = tk.BooleanVar(value=(name in cfg["lists"]) or fresh)
-        self.var_status = tk.StringVar(value=siteblock_status_line(status))
+        self.var_status = tk.StringVar(value=siteblock_window_status(status))
         self.var_msg = tk.StringVar(value="")
         self._build(cfg)
         self._sync()
@@ -3975,7 +3998,7 @@ class SiteBlockWindow(object):
 
     def refresh_status(self):
         if not self.closed:
-            self.var_status.set(siteblock_status_line(load_siteblock_status()))
+            self.var_status.set(siteblock_window_status(load_siteblock_status()))
 
     def _tick(self):
         if self.closed:
@@ -3996,15 +4019,9 @@ class SiteBlockWindow(object):
                 days[day] = w
             else:
                 days[day] = ""
-        if mode == "schedule" and not any(days.values()):
-            return None, "Tick at least one day for the schedule, or choose Always."
         lists = [name for name, _l in SITEBLOCK_LISTS if self.list_vars[name].get()]
         sites, problems = parse_sites_text(self.txt_sites.get("1.0", "end"))
-        if problems:
-            return None, "Check the sites: " + "; ".join(problems[:3])
-        if mode != "off" and not lists and not sites:
-            return None, "Tick a list or add a site to block."
-        return {"mode": mode, "days": days, "lists": lists, "sites": sites}, ""
+        return check_siteblock_settings(mode, days, lists, sites, problems)
 
     def _open(self, dialog):
         if self.dialog is not None and not self.dialog.closed:
